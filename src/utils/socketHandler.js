@@ -21,7 +21,7 @@ const initializeSocketHandlers = (io) => {
                 return next(new Error('Authentication error: No token provided'));
             }
 
-            const decoded = jwt.verify(token, process.env.JWT_SECRET);
+            const decoded = jwt.verify(token, process.env.JWT_SECRET || 'fallback_secret_123');
             const user = await User.findById(decoded.id).select('-password');
 
             if (!user) {
@@ -423,10 +423,11 @@ const initializeSocketHandlers = (io) => {
  */
 const updateUserOnlineStatus = async (userId, isOnline) => {
     try {
-        await User.findByIdAndUpdate(userId, {
-            isCurrentlyOnline: isOnline,
-            lastActive: isOnline ? new Date() : new Date(),
-        });
+        const updateData = { isCurrentlyOnline: isOnline };
+        if (isOnline) {
+            updateData.lastActive = new Date();
+        }
+        await User.findByIdAndUpdate(userId, updateData);
     } catch (error) {
         console.error('Update online status error:', error);
     }

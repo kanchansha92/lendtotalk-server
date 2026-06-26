@@ -274,15 +274,17 @@ if (process.env.NODE_ENV === 'development') {
 /* =========================
    ROUTES
 ========================= */
-app.use('/api/auth', require('./routes/authRoutes'));
+const { trackPresence } = require('./middlewares/authMiddleware');
+
+app.use('/api/auth', trackPresence, require('./routes/authRoutes'));
 app.use(sanitize);
-app.use('/api/onboarding', require('./routes/onboardingRoutes'));
-app.use("/api/discover", require("./routes/discoverRoutes"));
-app.use("/api/requests", require("./routes/requestRoutes"));
-app.use("/api/profile", require("./routes/usersRoutes"));
-app.use("/api/chat", require("./routes/chatRoutes"));
-app.use("/api/calls", require("./routes/callRoutes"));
-app.use("/api/subscription", require("./routes/subscriptionRoutes"));
+app.use('/api/onboarding', trackPresence, require('./routes/onboardingRoutes'));
+app.use("/api/discover", trackPresence, require("./routes/discoverRoutes"));
+app.use("/api/requests", trackPresence, require("./routes/requestRoutes"));
+app.use("/api/profile", trackPresence, require("./routes/usersRoutes"));
+app.use("/api/chat", trackPresence, require("./routes/chatRoutes"));
+app.use("/api/calls", trackPresence, require("./routes/callRoutes"));
+app.use("/api/subscription", trackPresence, require("./routes/subscriptionRoutes"));
 
 /* =========================
    HEALTH CHECK

@@ -129,6 +129,9 @@ const UserSchema = new mongoose.Schema(
       default: false,
     },
 
+    pushToken: { type: String, default: null },
+    pushPlatform: { type: String, default: null },
+
     // registrationStep: {
     //   type: String,
     //   enum: ["name", "email", "gender", "location", "completed"],
@@ -354,9 +357,11 @@ const UserSchema = new mongoose.Schema(
       type: String,
     },
   },
+
   {
     timestamps: true, // Adds createdAt and updatedAt
   }
+
 );
 
 // Index for geospatial queries
