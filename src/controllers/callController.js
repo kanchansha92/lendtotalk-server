@@ -2,7 +2,7 @@ const CallSession = require('../models/CallSession');
 const Conversation = require('../models/Conversation');
 const User = require('../models/User');
 const ConnectionRequest = require('../models/ConnectionRequest');
-const { v4: uuidv4 } = require('uuid');
+const crypto = require('crypto');
 
 /**
  * Helper function to check if two users are connected
@@ -63,7 +63,7 @@ exports.initiateCall = async (req, res) => {
         const conversation = await Conversation.findOrCreate([userId, receiverId]);
 
         // Generate unique call ID
-        const callId = uuidv4();
+        const callId = crypto.randomUUID();
 
         // Create call session
         const callSession = await CallSession.create({
@@ -98,20 +98,21 @@ exports.initiateCall = async (req, res) => {
 exports.getCallHistory = async (req, res) => {
     try {
         const userId = req.user._id;
-        const { page = 1, limit = 50 } = req.query;
+        const { page = 1, limit = 50, withUser } = req.query;
 
-        const callHistory = await CallSession.find({
-            $or: [{ caller: userId }, { receiver: userId }],
-        })
+        // All my calls, or (with ?withUser=<id>) only the calls between me and that person
+        const filter = withUser && require('mongoose').isValidObjectId(withUser)
+            ? { $or: [{ caller: userId, receiver: withUser }, { caller: withUser, receiver: userId }] }
+            : { $or: [{ caller: userId }, { receiver: userId }] };
+
+        const callHistory = await CallSession.find(filter)
             .populate('caller', 'name profilePicture')
             .populate('receiver', 'name profilePicture')
             .sort({ createdAt: -1 })
             .limit(limit * 1)
             .skip((page - 1) * limit);
 
-        const totalCalls = await CallSession.countDocuments({
-            $or: [{ caller: userId }, { receiver: userId }],
-        });
+        const totalCalls = await CallSession.countDocuments(filter);
 
         res.json({
             success: true,
@@ -247,4 +248,23 @@ exports.rejectCall = async (req, res) => {
             message: 'Failed to reject call',
         });
     }
+};
+
+/**
+ * ICE servers for WebRTC. STUN is always included; add a TURN server in .env
+ * (TURN_URL — comma separated allowed — plus TURN_USERNAME and TURN_CREDENTIAL)
+ * so calls also connect between very different networks (e.g. mobile data ↔ office Wi-Fi).
+ */
+exports.getIceServers = async (req, res) => {
+    const iceServers = [
+        { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
+    ];
+    if (process.env.TURN_URL) {
+        iceServers.push({
+            urls: process.env.TURN_URL.split(',').map(s => s.trim()).filter(Boolean),
+            username: process.env.TURN_USERNAME || undefined,
+            credential: process.env.TURN_CREDENTIAL || undefined,
+        });
+    }
+    res.json({ success: true, iceServers });
 };

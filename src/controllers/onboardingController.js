@@ -2,6 +2,19 @@
 const User = require('../models/User');
 const { uploadToCloudinary } = require('../utils/cloudinaryService');
 
+// ── Input helpers ──
+const isText = (v) => typeof v === 'string';
+const bad = (res, message) => res.status(400).json({ success: false, message });
+
+/** Log the real error on the server; send the app a clean message (no internal details). */
+const serverError = (res, label, error, message = 'Something went wrong. Please try again.') => {
+  console.error(`${label}:`, error);
+  if (error && error.name === 'ValidationError') {
+    return res.status(400).json({ success: false, message: 'Please check your details and try again.' });
+  }
+  return res.status(500).json({ success: false, message });
+};
+
 // @desc    Update user name
 // @route   POST /api/onboarding/name
 // @access  Private
@@ -10,11 +23,11 @@ exports.updateName = async (req, res) => {
     const { name } = req.body;
     const userId = req.user.id;
 
-    if (!name || name.trim().length < 2) {
-      return res.status(400).json({
-        success: false,
-        message: 'Please provide a valid name (at least 2 characters)',
-      });
+    if (!isText(name) || name.trim().length < 2) {
+      return bad(res, 'Please provide a valid name (at least 2 characters)');
+    }
+    if (name.trim().length > 50) {
+      return bad(res, 'Name can be at most 50 characters');
     }
 
     const user = await User.findById(userId);
@@ -39,12 +52,7 @@ exports.updateName = async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('Update Name Error:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Server error',
-      error: error.message,
-    });
+    serverError(res, 'Update Name Error', error);
   }
 };
 
@@ -57,9 +65,12 @@ exports.updateEmail = async (req, res) => {
     const userId = req.user.id;
 
     // Email is optional, but if provided, validate it
+    if (email !== undefined && email !== null && email !== '' && !isText(email)) {
+      return bad(res, 'Please provide a valid email address');
+    }
     if (email) {
       const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-      if (!emailRegex.test(email)) {
+      if (email.length > 254 || !emailRegex.test(email.trim())) {
         return res.status(400).json({
           success: false,
           message: 'Please provide a valid email address',
@@ -68,7 +79,7 @@ exports.updateEmail = async (req, res) => {
 
       // Check if email already exists
       const existingUser = await User.findOne({
-        email: email.toLowerCase(),
+        email: email.toLowerCase().trim(),
         _id: { $ne: userId },
       });
 
@@ -104,12 +115,7 @@ exports.updateEmail = async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('Update Email Error:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Server error',
-      error: error.message,
-    });
+    serverError(res, 'Update Email Error', error);
   }
 };
 
@@ -121,11 +127,14 @@ exports.updateAge = async (req, res) => {
     const { age, dateOfBirth } = req.body;
     const userId = req.user.id;
 
-    let calculatedAge = age;
+    let calculatedAge = typeof age === 'string' && age.trim() !== '' ? Number(age) : age;
 
     // If date of birth is provided, calculate age
     if (dateOfBirth) {
       const dob = new Date(dateOfBirth);
+      if (isNaN(dob.getTime()) || dob > new Date()) {
+        return bad(res, 'Please provide a valid date of birth');
+      }
       const today = new Date();
       calculatedAge = today.getFullYear() - dob.getFullYear();
       const monthDiff = today.getMonth() - dob.getMonth();
@@ -137,11 +146,14 @@ exports.updateAge = async (req, res) => {
       }
     }
 
-    if (!calculatedAge || calculatedAge < 18 || calculatedAge > 100) {
-      return res.status(400).json({
-        success: false,
-        message: 'You must be at least 18 years old to use this app',
-      });
+    if (typeof calculatedAge !== 'number' || !Number.isInteger(calculatedAge)) {
+      return bad(res, 'Please provide a valid age');
+    }
+    if (calculatedAge < 18) {
+      return bad(res, 'You must be at least 18 years old to use this app');
+    }
+    if (calculatedAge > 100) {
+      return bad(res, 'Please provide a valid age (18–100)');
     }
 
     const user = await User.findById(userId);
@@ -170,12 +182,7 @@ exports.updateAge = async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('Update Age Error:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Server error',
-      error: error.message,
-    });
+    serverError(res, 'Update Age Error', error);
   }
 };
 
@@ -188,7 +195,7 @@ exports.updateGender = async (req, res) => {
     const userId = req.user.id;
 
     const validGenders = ['male', 'female'];
-    if (!gender || !validGenders.includes(gender.toLowerCase())) {
+    if (!isText(gender) || !validGenders.includes(gender.trim().toLowerCase())) {
       return res.status(400).json({
         success: false,
         message: 'Please select a valid gender (Male or Female)',
@@ -204,7 +211,7 @@ exports.updateGender = async (req, res) => {
       });
     }
 
-    user.gender = gender.toLowerCase();
+    user.gender = gender.trim().toLowerCase();
     user.registrationStep = 'preference_selection';
     await user.save();
 
@@ -217,12 +224,7 @@ exports.updateGender = async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('Update Gender Error:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Server error',
-      error: error.message,
-    });
+    serverError(res, 'Update Gender Error', error);
   }
 };
 
@@ -241,7 +243,8 @@ exports.updateLookingFor = async (req, res) => {
       'prefer not to say',
     ];
 
-    if (!lookingFor || !validPreferences.includes(lookingFor.toLowerCase())) {
+    const preference = isText(lookingFor) ? lookingFor.trim().toLowerCase() : '';
+    if (!validPreferences.includes(preference)) {
       return res.status(400).json({
         success: false,
         message: 'Please select a valid preference',
@@ -257,7 +260,7 @@ exports.updateLookingFor = async (req, res) => {
       });
     }
 
-    user.lookingFor = lookingFor;
+    user.lookingFor = preference; // stored exactly as the allowed value
     user.registrationStep = 'interests_selection';
     await user.save();
 
@@ -270,12 +273,7 @@ exports.updateLookingFor = async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('Update Looking For Error:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Server error',
-      error: error.message,
-    });
+    serverError(res, 'Update Looking For Error', error);
   }
 };
 
@@ -295,11 +293,19 @@ exports.updateInterests = async (req, res) => {
     }
 
     // Validate: User can select up to 4 interests
-    if (interests.length < 1 || interests.length > 4) {
-      return res.status(400).json({
-        success: false,
-        message: 'Please select between 1 and 4 interests',
-      });
+    if (!interests.every(isText)) {
+      return bad(res, 'Each interest must be text');
+    }
+    // Clean up: trim, drop blanks, remove duplicates (case-insensitive)
+    const seen = new Set();
+    const cleaned = interests
+      .map((i) => i.trim())
+      .filter((i) => i && !seen.has(i.toLowerCase()) && seen.add(i.toLowerCase()));
+    if (cleaned.some((i) => i.length > 40)) {
+      return bad(res, 'Each interest can be at most 40 characters');
+    }
+    if (cleaned.length < 1 || cleaned.length > 4) {
+      return bad(res, 'Please select between 1 and 4 interests');
     }
 
     const user = await User.findById(userId);
@@ -311,7 +317,7 @@ exports.updateInterests = async (req, res) => {
       });
     }
 
-    user.interests = interests.map((interest) => interest.trim());
+    user.interests = cleaned;
     user.registrationStep = 'photo_upload';
     await user.save();
 
@@ -324,12 +330,7 @@ exports.updateInterests = async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('Update Interests Error:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Server error',
-      error: error.message,
-    });
+    serverError(res, 'Update Interests Error', error);
   }
 };
 
@@ -366,12 +367,7 @@ exports.getInterestsList = async (req, res) => {
       data: interestsList,
     });
   } catch (error) {
-    console.error('Get Interests List Error:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Server error',
-      error: error.message,
-    });
+    serverError(res, 'Get Interests List Error', error);
   }
 };
 
@@ -521,7 +517,7 @@ exports.uploadPhotos = async (req, res) => {
   try {
     const userId = req.user.id;
 
-    console.log("📸 Files received:", req.files?.length);
+
 
     if (!req.files || req.files.length === 0) {
       return res.status(400).json({
@@ -533,7 +529,7 @@ exports.uploadPhotos = async (req, res) => {
     if (req.files.length > 6) {
       return res.status(400).json({
         success: false,
-        message: "You can upload up to 6 photos only",
+        message: "You can upload up to 6 photos.",
       });
     }
 
@@ -545,38 +541,43 @@ exports.uploadPhotos = async (req, res) => {
       });
     }
 
-    const uploadedPhotos = [];
-    const isFirstUpload = user.photos.length === 0; // ✅ FIXED
+    // Upload all photos at the same time (much faster than one by one)
+    const results = await Promise.all(
+      req.files.map((file) =>
+        uploadToCloudinary(file.buffer, {
+          folder: "lend2talk/profiles",
+          resource_type: "image",
+          transformation: [
+            { width: 800, height: 800, crop: "fill", gravity: "face" },
+            { quality: "auto" },
+          ],
+        })
+      )
+    );
+    const uploadedPhotos = results.map((r) => ({
+      url: r.secure_url,
+      isPrimary: false,
+      uploadedAt: new Date(),
+    }));
 
-    for (let i = 0; i < req.files.length; i++) {
-      const file = req.files[i];
-
-      console.log("⬆ Uploading:", file.mimetype, file.size);
-
-      const uploadResult = await uploadToCloudinary(file.buffer, {
-        folder: "lend2talk/profiles",
-        resource_type: "image",
-        transformation: [
-          { width: 800, height: 800, crop: "fill", gravity: "face" },
-          { quality: "auto" },
-        ],
-      });
-
-      uploadedPhotos.push({
-        url: uploadResult.secure_url,
-        isPrimary: isFirstUpload && i === 0,
-        uploadedAt: new Date(),
-      });
+    // Still signing up (e.g. went back to the photo step): replace the sign-up photos
+    // instead of adding them again. After sign-up (Edit Profile): add to the existing photos.
+    if (!user.profileCompleted) {
+      user.photos = uploadedPhotos;
+    } else {
+      user.photos.push(...uploadedPhotos);
     }
 
-    // Set profile picture if not already set or if explicitly updating
-    if (uploadedPhotos.length > 0) {
-      user.profilePicture = uploadedPhotos[0].url;
+    // The first new photo becomes the profile picture; exactly one photo is marked primary
+    user.profilePicture = uploadedPhotos[0].url;
+    user.photos.forEach((p) => {
+      p.isPrimary = p.url === user.profilePicture;
+    });
+    uploadedPhotos[0].isPrimary = true;
+
+    if (!user.profileCompleted) {
+      user.registrationStep = "bio-entry";
     }
-
-    user.photos.push(...uploadedPhotos);
-    user.registrationStep = "bio-entry";
-
     await user.save();
 
     res.json({
@@ -589,14 +590,7 @@ exports.uploadPhotos = async (req, res) => {
       },
     });
   } catch (error) {
-    console.error("🔥 Upload Photos Error:", error);
-    console.error("🔥 Stack:", error.stack);
-
-    res.status(500).json({
-      success: false,
-      message: "Server error during photo upload",
-      error: error.message,
-    });
+    serverError(res, "Upload Photos Error", error, "Couldn't upload your photos. Please try again.");
   }
 };
 
@@ -1034,11 +1028,11 @@ exports.updateBio = async (req, res) => {
     const userId = req.user.id;
 
     // Validate bio
-    if (!bio || bio.trim().length < 5) {
-      return res.status(400).json({
-        success: false,
-        message: "Please provide a valid bio (at least 5 characters)",
-      });
+    if (!isText(bio) || bio.trim().length < 5) {
+      return bad(res, "Please provide a valid bio (at least 5 characters)");
+    }
+    if (bio.trim().length > 500) {
+      return bad(res, "Bio can be at most 500 characters");
     }
 
     const user = await User.findById(userId);
@@ -1067,12 +1061,7 @@ exports.updateBio = async (req, res) => {
       },
     });
   } catch (error) {
-    console.error("Update Bio Error:", error);
-    res.status(500).json({
-      success: false,
-      message: "Server error",
-      error: error.message,
-    });
+    serverError(res, "Update Bio Error", error);
   }
 };
 
@@ -1090,6 +1079,29 @@ exports.enableLocation = async (req, res) => {
       locationSource,
     } = req.body;
 
+    // Check everything before changing the profile
+    if (locationSource !== "gps" && locationSource !== "manual") {
+      return bad(res, "Please choose how to set your location (GPS or manual)");
+    }
+    const lat = typeof latitude === "string" && latitude.trim() !== "" ? Number(latitude) : latitude;
+    const lng = typeof longitude === "string" && longitude.trim() !== "" ? Number(longitude) : longitude;
+    if (locationSource === "gps") {
+      if (typeof lat !== "number" || typeof lng !== "number" || !Number.isFinite(lat) || !Number.isFinite(lng)) {
+        return bad(res, "Latitude & longitude required for GPS");
+      }
+      if (lat < -90 || lat > 90 || lng < -180 || lng > 180) {
+        return bad(res, "Please provide a valid location");
+      }
+    }
+    for (const v of [address, city, state, country]) {
+      if (v !== undefined && v !== null && (!isText(v) || v.length > 200)) {
+        return bad(res, "Please provide a valid address");
+      }
+    }
+    if (locationSource === "manual" && (!isText(city) || !city.trim() || !isText(country) || !country.trim())) {
+      return bad(res, "City and country are required");
+    }
+
     const user = await User.findById(userId);
     if (!user) {
       return res.status(404).json({
@@ -1105,17 +1117,10 @@ exports.enableLocation = async (req, res) => {
     // 📍 GPS LOCATION
     // ===============================
     if (locationSource === "gps") {
-      if (!latitude || !longitude) {
-        return res.status(400).json({
-          success: false,
-          message: "Latitude & longitude required for GPS",
-        });
-      }
-
       // ✅ GeoJSON (ONLY coordinates)
       user.location = {
         type: "Point",
-        coordinates: [longitude, latitude],
+        coordinates: [lng, lat],
       };
 
       // ✅ Address fields
@@ -1129,13 +1134,6 @@ exports.enableLocation = async (req, res) => {
     // 🏠 MANUAL LOCATION
     // ===============================
     if (locationSource === "manual") {
-      if (!city || !country) {
-        return res.status(400).json({
-          success: false,
-          message: "City and country are required",
-        });
-      }
-
       // ✅ Keep GeoJSON valid (no GPS yet)
       user.location = {
         type: "Point",
@@ -1143,10 +1141,10 @@ exports.enableLocation = async (req, res) => {
       };
 
       // ✅ Address fields
-      user.address = address || `${city}, ${country}`;
-      user.city = city;
+      user.address = address || `${city.trim()}, ${country.trim()}`;
+      user.city = city.trim();
       user.state = state || "";
-      user.country = country;
+      user.country = country.trim();
     }
 
     user.registrationStep = "completed";
@@ -1164,11 +1162,7 @@ exports.enableLocation = async (req, res) => {
       },
     });
   } catch (error) {
-    console.error("Location Error:", error);
-    res.status(500).json({
-      success: false,
-      message: "Server error",
-    });
+    serverError(res, "Location Error", error);
   }
 };
 
@@ -1203,12 +1197,7 @@ exports.skipLocation = async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('Skip Location Error:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Server error',
-      error: error.message,
-    });
+    serverError(res, 'Skip Location Error', error);
   }
 };
 
@@ -1220,7 +1209,7 @@ exports.getOnboardingProgress = async (req, res) => {
     const userId = req.user.id;
 
     const user = await User.findById(userId).select(
-      'name email age dateOfBirth gender lookingFor interests profilePicture photos location locationEnabled registrationStep profileCompleted'
+      'name email age dateOfBirth gender lookingFor interests profilePicture photos bio location locationEnabled registrationStep profileCompleted'
     );
 
     if (!user) {
@@ -1245,13 +1234,15 @@ exports.getOnboardingProgress = async (req, res) => {
     if (user.interests && user.interests.length > 0)
       progress.completedSteps.push('interests_selection');
     if (user.profilePicture) progress.completedSteps.push('photo_upload');
+    if (user.bio) progress.completedSteps.push('bio-entry');
     if (user.locationEnabled || user.registrationStep === 'completed')
       progress.completedSteps.push('location_setup');
 
     // Calculate percentage
-    const totalSteps = 8;
+    const totalSteps = 9;
     const completedCount = progress.completedSteps.length;
-    progress.percentage = Math.round((completedCount / totalSteps) * 100);
+    // A finished profile is 100% even if optional steps (email) were skipped
+    progress.percentage = user.profileCompleted ? 100 : Math.round((completedCount / totalSteps) * 100);
 
     res.json({
       success: true,
@@ -1266,6 +1257,7 @@ exports.getOnboardingProgress = async (req, res) => {
           interests: user.interests,
           profilePicture: user.profilePicture,
           photos: user.photos,
+          bio: user.bio,
           locationEnabled: user.locationEnabled,
           location: user.location,
         },
@@ -1273,12 +1265,7 @@ exports.getOnboardingProgress = async (req, res) => {
       },
     });
   } catch (error) {
-    console.error('Get Onboarding Progress Error:', error);
-    res.status(500).json({
-      success: false,
-      message: 'Server error',
-      error: error.message,
-    });
+    serverError(res, 'Get Onboarding Progress Error', error);
   }
 };
 

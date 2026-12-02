@@ -1151,6 +1151,7 @@
 const Conversation = require('../models/Conversation');
 const Message = require('../models/Message');
 const User = require('../models/User');
+const { planInfo, activePlan } = require('../utils/plan');
 const ConnectionRequest = require('../models/ConnectionRequest');
 const cloudinary = require('../config/cloudinary');
 const streamifier = require('streamifier');
@@ -1165,6 +1166,29 @@ const { sendPushToUser } = require('../utils/push');
  *   2. Each socket joining a room named after its userId (socket.join(userId))
  * Requires io to be available via app.set('io', io) in your server setup.
  */
+// Tell the other person in each chat which messages were deleted, so their screen updates at once
+async function notifyMessagesDeleted(req, userId, messageIds) {
+    try {
+        const deleted = await Message.find({ _id: { $in: messageIds }, sender: userId, isDeleted: true })
+            .select('_id conversationId');
+        const byConversation = {};
+        deleted.forEach((m) => {
+            const cid = m.conversationId.toString();
+            (byConversation[cid] = byConversation[cid] || []).push(m._id.toString());
+        });
+        for (const [cid, ids] of Object.entries(byConversation)) {
+            const conv = await Conversation.findById(cid).select('participants');
+            (conv?.participants || []).forEach((p) => {
+                if (p.toString() !== userId.toString()) {
+                    emitToUser(req, p, 'messages_deleted', { conversationId: cid, messageIds: ids });
+                }
+            });
+        }
+    } catch (e) {
+        console.error('notifyMessagesDeleted error:', e);
+    }
+}
+
 function emitToUser(req, userId, event, payload) {
     try {
         const io = req.app.get('io');
@@ -1752,14 +1776,17 @@ exports.sendAudioMessage = async (req, res) => {
         );
         const receiver = await User.findById(otherParticipantId);
 
-        // ✅ VIP Logic: Both must be VIP
-        const isSenderVip = sender.subscription?.type === 'vip';
-        const isReceiverVip = receiver.subscription?.type === 'vip';
+        // ✅ VIP Logic: Both must have an active (not ended) VIP plan
+        const senderPlan = planInfo(sender);
+        const isSenderVip = senderPlan.plan === 'vip';
+        const isReceiverVip = !!receiver && activePlan(receiver) === 'vip';
 
         if (!isSenderVip) {
             return res.status(403).json({
                 success: false,
-                message: 'Voice notes are a VIP feature. Please upgrade to VIP to send voice notes.',
+                message: senderPlan.expiredPlan === 'vip'
+                    ? 'Your VIP plan has ended. Renew VIP to send voice notes.'
+                    : 'Voice notes are a VIP feature. Please upgrade to VIP to send voice notes.',
             });
         }
 
@@ -1916,6 +1943,7 @@ exports.deleteMessage = async (req, res) => {
         }
 
         await message.softDelete(userId);
+        await notifyMessagesDeleted(req, userId, [message._id]);
 
         res.json({ success: true, message: 'Message deleted' });
     } catch (error) {
@@ -1984,6 +2012,10 @@ exports.deleteMessagesBulk = async (req, res) => {
                 },
             }
         );
+
+        if (result.modifiedCount > 0) {
+            await notifyMessagesDeleted(req, userId, messageIds);
+        }
 
         res.json({
             success: true,
@@ -2234,23 +2266,30 @@ exports.updateConversationKeys = async (req, res) => {
             });
         }
 
+        // A chat keeps the first key it was given, so two people opening a new chat at the same time
+        // can't end up with different keys. Keys are only added for participants who don't have one yet.
+        const participantIds = conversation.participants.map((p) => p.toString());
+        const existingKey = conversation.encryptedSymmetricKeys.find((k) => k.encryptedKey);
         keys.forEach((newKey) => {
-            const index = conversation.encryptedSymmetricKeys.findIndex(
+            if (!newKey || !newKey.userId || !participantIds.includes(newKey.userId.toString())) return;
+            const has = conversation.encryptedSymmetricKeys.some(
                 (k) => k.userId.toString() === newKey.userId.toString()
             );
-
-            if (index !== -1) {
-                conversation.encryptedSymmetricKeys[index].encryptedKey = newKey.encryptedKey;
-            } else {
-                conversation.encryptedSymmetricKeys.push(newKey);
+            if (!has) {
+                conversation.encryptedSymmetricKeys.push({
+                    userId: newKey.userId,
+                    encryptedKey: existingKey ? existingKey.encryptedKey : newKey.encryptedKey,
+                });
             }
         });
-
         await conversation.save();
-
+        const mine = conversation.encryptedSymmetricKeys.find(
+            (k) => k.userId.toString() === userId.toString()
+        );
         res.json({
             success: true,
             message: 'Conversation keys updated successfully',
+            encryptedKey: mine ? mine.encryptedKey : null,
         });
     } catch (error) {
         console.error('Update conversation keys error:', error);
@@ -2280,7 +2319,13 @@ exports.downloadProxy = async (req, res) => {
             return res.status(400).json({ success: false, message: 'Invalid URL' });
         }
 
-        const isAllowed = allowedHosts.some((host) => parsedUrl.hostname.endsWith(host));
+        // Match the host exactly or as a real subdomain (".cloudinary.com"), so look-alike
+        // domains such as "notcloudinary.com" are refused. Only web links are accepted.
+        const isAllowed =
+            (parsedUrl.protocol === 'https:' || parsedUrl.protocol === 'http:') &&
+            allowedHosts.some(
+                (host) => parsedUrl.hostname === host || parsedUrl.hostname.endsWith('.' + host)
+            );
         if (!isAllowed) {
             return res.status(403).json({ success: false, message: 'URL not allowed' });
         }
@@ -2325,4 +2370,4 @@ exports.downloadProxy = async (req, res) => {
         console.error('Download proxy error:', error);
         res.status(500).json({ success: false, message: 'Proxy error' });
     }
-};
+};

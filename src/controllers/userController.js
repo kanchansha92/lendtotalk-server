@@ -57,7 +57,7 @@ exports.reportUser = async (req, res) => {
         const { reason, description } = req.body;
 
         if (!reason) {
-            return res.status(400).json({ success: false, message: "Reason is required" });
+            return res.status(400).json({ success: false, message: "Please choose a reason." });
         }
 
         const report = await Report.create({

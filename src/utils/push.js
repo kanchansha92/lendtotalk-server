@@ -10,7 +10,7 @@ const expo = new Expo();
  * @param {object} user  A User document (must contain pushToken)
  * @param {object} opts  { title, body, data }
  */
-async function sendPushToUser(user, { title, body, data } = {}) {
+async function sendPushToUser(user, { title, body, data, channelId, ttl } = {}) {
     const token = user?.pushToken;
     if (!token || !Expo.isExpoPushToken(token)) return;
 
@@ -21,8 +21,9 @@ async function sendPushToUser(user, { title, body, data } = {}) {
             title,
             body,
             data: data || {},
-            channelId: 'messages', // must match the Android channel in notificationService.ts
+            channelId: channelId || 'messages', // must match the Android channel in notificationService.ts
             priority: 'high',
+            ...(ttl ? { ttl } : {}),
         }];
 
         const chunks = expo.chunkPushNotifications(messages);

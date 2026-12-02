@@ -315,7 +315,8 @@ const UserSchema = new mongoose.Schema(
     },
     blockedReason: String,
     lastLogin: Date,
-    lastActive: Date,
+    // NOTE: `lastActive` is already declared above (with a default); a second
+    // declaration here made Mongoose warn about a duplicate schema path.
 
     // Subscription
     subscription: {
@@ -360,6 +361,22 @@ const UserSchema = new mongoose.Schema(
 
   {
     timestamps: true, // Adds createdAt and updatedAt
+    // Never send secrets to the app: whenever a user record is turned into JSON (any API reply),
+    // the password hash, one-time codes and reset tokens are left out. Stored data is unchanged.
+    toJSON: {
+      transform(doc, ret) {
+        delete ret.password;
+        delete ret.otp;
+        delete ret.otpPlain;
+        delete ret.otpExpiry;
+        delete ret.otpAttempts;
+        delete ret.otpResendCount;
+        delete ret.otpLastSentAt;
+        delete ret.resetPasswordToken;
+        delete ret.resetPasswordExpiry;
+        return ret;
+      },
+    },
   }
 
 );
@@ -416,10 +433,12 @@ UserSchema.methods.getPublicProfile = function () {
     interests: this.interests,
     occupation: this.occupation,
     education: this.education,
-    location: this.privacy.showDistance
+    // city/state are top-level fields; `location` is a GeoJSON Point (type/coordinates)
+    // and has no city/state, so the old code always returned undefined values.
+    location: this.privacy?.showDistance
       ? {
-        city: this.location.city,
-        state: this.location.state,
+        city: this.city,
+        state: this.state,
       }
       : null,
   };
@@ -433,11 +452,9 @@ UserSchema.methods.updateLastActive = async function () {
 
 // Password hashing pre-save hook
 UserSchema.pre('save', async function () {
-  console.log(`[DEBUG] Pre-save hook for user ${this._id}. Password modified: ${this.isModified('password')}`);
   if (!this.isModified('password')) return;
   const salt = await bcrypt.genSalt(10);
   this.password = await bcrypt.hash(this.password, salt);
-  console.log(`[DEBUG] Password hashed. New length: ${this.password.length}`);
 });
 
 // Method to compare password
@@ -445,4 +462,4 @@ UserSchema.methods.matchPassword = async function (enteredPassword) {
   return await bcrypt.compare(enteredPassword, this.password);
 };
 
-module.exports = mongoose.model('User', UserSchema);
+module.exports = mongoose.model('User', UserSchema);

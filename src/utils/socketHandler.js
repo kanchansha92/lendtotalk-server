@@ -7,6 +7,67 @@ const CallSession = require('../models/CallSession');
 // Store active socket connections
 const userSockets = new Map(); // userId -> Set(socketId)
 const socketUsers = new Map(); // socketId -> userId
+const { sendPushToUser } = require('./push');
+
+// ── Calls ──
+const RING_TIMEOUT_MS = Number(process.env.CALL_RING_TIMEOUT_MS) || 45000;     // unanswered calls become "missed" after this
+const CALL_DROP_GRACE_MS = Number(process.env.CALL_DROP_GRACE_MS) || 20000;  // time a phone has to reconnect before its call ends
+const activeCalls = new Map(); // callId -> { callId, callerId, receiverId, callType, caller, status, ringTimer }
+const userCall = new Map();    // userId -> callId they're in (ringing or ongoing)
+const dropTimers = new Map();  // userId -> timer started when their last socket dropped
+
+const incomingPayload = (call) => ({
+    callId: call.callId,
+    caller: call.caller,
+    callType: call.callType,
+    conversationId: call.conversationId,
+});
+
+const finishCall = (callId) => {
+    const call = activeCalls.get(callId);
+    if (!call) return;
+    clearTimeout(call.ringTimer);
+    activeCalls.delete(callId);
+    if (userCall.get(call.callerId) === callId) userCall.delete(call.callerId);
+    if (userCall.get(call.receiverId) === callId) userCall.delete(call.receiverId);
+};
+
+const markMissed = async (io, callId) => {
+    const call = activeCalls.get(callId);
+    if (!call || call.status !== 'ringing') return;
+    finishCall(callId);
+    try {
+        const callSession = await CallSession.findOne({ callId });
+        if (callSession && !callSession.answeredAt) await callSession.markAsMissed();
+        const receiver = await User.findById(call.receiverId).select('pushToken');
+        sendPushToUser(receiver, {
+            title: 'Missed call',
+            body: `${call.caller.name || 'Someone'} tried to ${call.callType === 'video' ? 'video call' : 'call'} you`,
+            data: { type: 'missed_call', callId, participantId: call.callerId },
+        });
+    } catch (e) {
+        console.error('Mark missed error:', e);
+    }
+    io.to(call.callerId).emit('call_missed', { callId });
+    io.to(call.receiverId).emit('call_missed', { callId });
+};
+
+const endDroppedCall = async (io, callId, droppedUserId) => {
+    const call = activeCalls.get(callId);
+    if (!call) return;
+    finishCall(callId);
+    try {
+        const callSession = await CallSession.findOne({ callId });
+        if (callSession && !['ended', 'missed', 'rejected', 'busy', 'failed'].includes(callSession.status)) {
+            if (callSession.answeredAt) await callSession.end('connection_failed');
+            else { callSession.status = 'missed'; callSession.endReason = 'connection_failed'; callSession.endedAt = new Date(); await callSession.save(); }
+        }
+    } catch (e) {
+        console.error('Dropped call error:', e);
+    }
+    const other = droppedUserId === call.callerId ? call.receiverId : call.callerId;
+    io.to(other).emit('call_ended', { callId, endReason: 'connection_failed' });
+};
 
 /**
  * Initialize Socket.IO handlers
@@ -21,7 +82,7 @@ const initializeSocketHandlers = (io) => {
                 return next(new Error('Authentication error: No token provided'));
             }
 
-            const decoded = jwt.verify(token, process.env.JWT_SECRET || 'fallback_secret_123');
+            const decoded = jwt.verify(token, process.env.JWT_SECRET);
             const user = await User.findById(decoded.id).select('-password');
 
             if (!user) {
@@ -32,7 +93,12 @@ const initializeSocketHandlers = (io) => {
             socket.user = user;
             next();
         } catch (error) {
-            next(new Error('Authentication error: Invalid token'));
+            if (error && (error.name === 'JsonWebTokenError' || error.name === 'TokenExpiredError' || error.name === 'NotBeforeError')) {
+                return next(new Error('Authentication error: Invalid token'));
+            }
+            // Database slow or unreachable: not a bad login. The app retries on "Server busy".
+            console.error('Socket auth failed (server problem):', error && error.message);
+            next(new Error('Server busy: please retry'));
         }
     });
 
@@ -57,6 +123,18 @@ const initializeSocketHandlers = (io) => {
         userSockets.get(userId).add(socket.id);
         socketUsers.set(socket.id, userId);
 
+        // Back online during a call: cancel the "connection lost" timer
+        if (dropTimers.has(userId)) {
+            clearTimeout(dropTimers.get(userId));
+            dropTimers.delete(userId);
+        }
+        // A call is ringing for this user (e.g. app opened from the call notification)
+        const ringingId = userCall.get(userId);
+        const ringing = ringingId && activeCalls.get(ringingId);
+        if (ringing && ringing.receiverId === userId && ringing.status === 'ringing') {
+            socket.emit('incoming_call', incomingPayload(ringing));
+        }
+
         // ==================== MESSAGING EVENTS ====================
 
         /**
@@ -65,6 +143,20 @@ const initializeSocketHandlers = (io) => {
         socket.on('send_message', async (data) => {
             try {
                 const { conversationId, messageType, content, fileUrl, fileName, fileSize, mimeType, replyTo, iv, isEncrypted } = data;
+
+                // Authorization: the sender MUST be a participant of the conversation.
+                // Without this check any authenticated user could inject messages into
+                // any conversation just by guessing/knowing a conversationId (IDOR).
+                const conversation = await Conversation.findById(conversationId);
+                if (!conversation) {
+                    return socket.emit('message_error', { error: 'Conversation not found' });
+                }
+                const isParticipant = conversation.participants.some(
+                    (p) => p.toString() === userId
+                );
+                if (!isParticipant) {
+                    return socket.emit('message_error', { error: 'Not authorized for this conversation' });
+                }
 
                 // Create message
                 const message = await Message.create({
@@ -82,24 +174,21 @@ const initializeSocketHandlers = (io) => {
                 });
 
                 // Update conversation
-                const conversation = await Conversation.findById(conversationId);
-                if (conversation) {
-                    await conversation.updateLastMessage(message._id);
+                await conversation.updateLastMessage(message._id);
 
-                    // Increment unread for other participants
-                    const otherParticipants = conversation.participants.filter(
-                        (p) => p.toString() !== userId
-                    );
+                // Increment unread for other participants
+                const otherParticipants = conversation.participants.filter(
+                    (p) => p.toString() !== userId
+                );
 
-                    for (const participantId of otherParticipants) {
-                        await conversation.incrementUnread(participantId);
+                for (const participantId of otherParticipants) {
+                    await conversation.incrementUnread(participantId);
 
-                        // Emit to other participant's devices if online
-                        const targetId = participantId.toString();
-                        if (userSockets.has(targetId)) {
-                            await message.populate('sender', 'name profilePicture');
-                            io.to(targetId).emit('new_message', message);
-                        }
+                    // Emit to other participant's devices if online
+                    const targetId = participantId.toString();
+                    if (userSockets.has(targetId)) {
+                        await message.populate('sender', 'name profilePicture');
+                        io.to(targetId).emit('new_message', message);
                     }
                 }
 
@@ -120,19 +209,6 @@ const initializeSocketHandlers = (io) => {
                 myId: socket.userId,
                 mySocketId: socket.id
             });
-        });
-
-        // ==================== CALLING EVENTS ====================
-
-        /**
-         * Call ringing event (receiver is alerted)
-         */
-        socket.on('call_ringing', (data) => {
-            const { callId, callerId } = data;
-            if (userSockets.has(callerId)) {
-                console.log(`Call ringing: ${callId} acknowledged. Notifying caller devices: ${callerId}`);
-                io.to(callerId).emit('call_ringing', { callId });
-            }
         });
 
         /**
@@ -207,9 +283,10 @@ const initializeSocketHandlers = (io) => {
         socket.on('typing_stop', (data) => {
             const { conversationId, recipientId } = data;
 
-            const recipientSocketId = userSockets.get(recipientId);
-            if (recipientSocketId) {
-                io.to(recipientSocketId).emit('user_stopped_typing', {
+            // userSockets.get() returns a Set of socket ids, not a room name.
+            // Emit to the recipient's room (like typing_start) so "stopped typing" actually fires.
+            if (userSockets.has(recipientId)) {
+                io.to(recipientId).emit('user_stopped_typing', {
                     conversationId,
                     userId,
                 });
@@ -217,178 +294,178 @@ const initializeSocketHandlers = (io) => {
         });
 
         // ==================== CALL EVENTS ====================
+        // Who is in which call lives in `activeCalls` / `userCall` (below), so the server can
+        // relay signalling to the right person, spot "busy", time out unanswered calls and
+        // re-deliver a ringing call to a phone that reconnects (e.g. opened from a push).
 
-        /**
-         * Initiate call
-         */
+        /** Caller starts ringing the other person */
         socket.on('call_initiate', async (data) => {
             try {
-                const { callId, receiverId, callType } = data;
-
+                const { callId } = data || {};
                 const callSession = await CallSession.findOne({ callId });
-                if (!callSession) {
-                    return socket.emit('call_error', { error: 'Call session not found' });
+                if (!callSession) return socket.emit('call_error', { callId, error: 'Call session not found' });
+                const callerId = callSession.caller.toString();
+                const receiverId = callSession.receiver.toString();
+                if (callerId !== userId) return socket.emit('call_error', { callId, error: 'Not your call' });
+                if (callSession.status !== 'initiated') return; // already handled (duplicate emit)
+
+                // Busy: the other person is already in (or being rung for) another call
+                const busyWith = userCall.get(receiverId);
+                if (busyWith && busyWith !== callId && activeCalls.has(busyWith)) {
+                    callSession.status = 'busy';
+                    callSession.endReason = 'busy';
+                    callSession.endedAt = new Date();
+                    await callSession.save();
+                    return socket.emit('call_busy', { callId });
                 }
 
-                // Update status to ringing
                 callSession.status = 'ringing';
                 await callSession.save();
+                await callSession.populate('caller', 'name profilePicture');
 
-                // Notify receiver devices
-                console.log(`=== CALL DEBUG ===`);
-                console.log(`Active users map size: ${userSockets.size}`);
-                console.log(`All active userIds: ${Array.from(userSockets.keys()).join(', ')}`);
-                console.log(`Call initiate: ${callId} from ${userId} to ${receiverId}. Status: ${userSockets.has(receiverId) ? 'ONLINE' : 'OFFLINE'}`);
+                const call = {
+                    callId, callerId, receiverId,
+                    callType: callSession.callType,
+                    conversationId: callSession.conversationId ? callSession.conversationId.toString() : null,
+                    caller: { _id: callerId, name: callSession.caller.name, profilePicture: callSession.caller.profilePicture },
+                    status: 'ringing',
+                    ringTimer: null,
+                };
+                activeCalls.set(callId, call);
+                userCall.set(callerId, callId);
+                userCall.set(receiverId, callId);
+
+                // No answer within RING_TIMEOUT_MS → missed call
+                call.ringTimer = setTimeout(() => markMissed(io, callId), RING_TIMEOUT_MS);
 
                 if (userSockets.has(receiverId)) {
-                    await callSession.populate('caller', 'name profilePicture');
-                    io.to(receiverId).emit('incoming_call', {
-                        callId,
-                        caller: callSession.caller,
-                        callType,
-                    });
-                    console.log(`Sent incoming_call to Room: ${receiverId}`);
+                    io.to(receiverId).emit('incoming_call', incomingPayload(call));
                 } else {
-                    // Receiver is offline
-                    socket.emit('call_error', { error: 'User is offline' });
+                    // Phone offline / app closed: wake it with a push. When the app opens and
+                    // reconnects, the ringing call is delivered again (see the connection handler).
+                    const receiver = await User.findById(receiverId).select('pushToken');
+                    sendPushToUser(receiver, {
+                        title: call.caller.name || 'Lend2Talk',
+                        body: call.callType === 'video' ? 'Incoming video call' : 'Incoming voice call',
+                        data: { type: 'incoming_call', callId },
+                        channelId: 'calls',
+                        ttl: Math.ceil(RING_TIMEOUT_MS / 1000),
+                    });
                 }
             } catch (error) {
                 console.error('Call initiate error:', error);
-                socket.emit('call_error', { error: 'Failed to initiate call' });
+                socket.emit('call_error', { callId: data?.callId, error: 'Failed to start the call' });
             }
         });
 
-        /**
-         * Accept call
-         */
+        /** Receiver's phone is ringing → caller hears the ringback */
+        socket.on('call_ringing', (data) => {
+            const call = activeCalls.get(data?.callId);
+            if (!call || call.receiverId !== userId) return;
+            io.to(call.callerId).emit('call_ringing', { callId: call.callId });
+        });
+
+        /** Receiver accepts */
         socket.on('call_accept', async (data) => {
             try {
-                const { callId } = data;
-
-                const callSession = await CallSession.findOne({ callId });
-                if (!callSession) {
-                    return socket.emit('call_error', { error: 'Call session not found' });
+                const call = activeCalls.get(data?.callId);
+                if (!call || call.receiverId !== userId || call.status !== 'ringing') {
+                    return socket.emit('call_error', { callId: data?.callId, error: 'This call is no longer available' });
                 }
-
-                await callSession.answer();
-
-                // Notify caller devices
-                const callerId = callSession.caller.toString();
-                if (userSockets.has(callerId)) {
-                    io.to(callerId).emit('call_accepted', { callId });
-                }
+                clearTimeout(call.ringTimer);
+                call.status = 'ongoing';
+                const callSession = await CallSession.findOne({ callId: call.callId });
+                if (callSession) await callSession.answer();
+                io.to(call.callerId).emit('call_accepted', { callId: call.callId });
+                // stop ringing on the receiver's other phones/tabs
+                socket.to(call.receiverId).emit('call_answered_elsewhere', { callId: call.callId });
             } catch (error) {
                 console.error('Call accept error:', error);
-                socket.emit('call_error', { error: 'Failed to accept call' });
+                socket.emit('call_error', { callId: data?.callId, error: 'Failed to accept call' });
             }
         });
 
-        /**
-         * Reject call
-         */
+        /** Receiver declines */
         socket.on('call_reject', async (data) => {
             try {
-                const { callId } = data;
-
-                const callSession = await CallSession.findOne({ callId });
-                if (!callSession) {
-                    return socket.emit('call_error', { error: 'Call session not found' });
-                }
-
-                await callSession.reject();
-
-                // Notify caller devices
-                const callerId = callSession.caller.toString();
-                if (userSockets.has(callerId)) {
-                    io.to(callerId).emit('call_rejected', { callId });
-                }
+                const call = activeCalls.get(data?.callId);
+                if (!call || call.receiverId !== userId) return;
+                const callSession = await CallSession.findOne({ callId: call.callId });
+                if (callSession) await callSession.reject();
+                finishCall(call.callId);
+                io.to(call.callerId).emit('call_rejected', { callId: call.callId });
+                socket.to(call.receiverId).emit('call_answered_elsewhere', { callId: call.callId });
             } catch (error) {
                 console.error('Call reject error:', error);
-                socket.emit('call_error', { error: 'Failed to reject call' });
             }
         });
 
-        /**
-         * End call
-         */
+        /** Receiver's phone is already on another call */
+        socket.on('call_busy', async (data) => {
+            try {
+                const call = activeCalls.get(data?.callId);
+                if (!call || call.receiverId !== userId || call.status !== 'ringing') return;
+                const callSession = await CallSession.findOne({ callId: call.callId });
+                if (callSession) {
+                    callSession.status = 'busy';
+                    callSession.endReason = 'busy';
+                    callSession.endedAt = new Date();
+                    await callSession.save();
+                }
+                finishCall(call.callId);
+                io.to(call.callerId).emit('call_busy', { callId: call.callId });
+            } catch (error) {
+                console.error('Call busy error:', error);
+            }
+        });
+
+        /** Either side hangs up (caller can also cancel while it's still ringing) */
         socket.on('call_end', async (data) => {
             try {
-                const { callId } = data;
-
+                const callId = data?.callId;
+                const call = activeCalls.get(callId);
                 const callSession = await CallSession.findOne({ callId });
-                if (!callSession) {
-                    return socket.emit('call_error', { error: 'Call session not found' });
+                if (!callSession) return;
+                const callerId = callSession.caller.toString();
+                const receiverId = callSession.receiver.toString();
+                if (userId !== callerId && userId !== receiverId) return;
+                const endReason = userId === callerId ? 'caller_ended' : 'receiver_ended';
+                if (['ended', 'missed', 'rejected', 'busy', 'failed'].includes(callSession.status)) {
+                    // already over – just make sure both sides close
+                } else if (!callSession.answeredAt) {
+                    // cancelled before anyone answered → a missed call for the receiver
+                    callSession.status = 'missed';
+                    callSession.endReason = endReason;
+                    callSession.endedAt = new Date();
+                    await callSession.save();
+                } else {
+                    await callSession.end(endReason);
                 }
-
-                const endReason = userId === callSession.caller.toString()
-                    ? 'caller_ended'
-                    : 'receiver_ended';
-
-                await callSession.end(endReason);
-
-                // Notify other participant
-                const otherUserId = userId === callSession.caller.toString()
-                    ? callSession.receiver.toString()
-                    : callSession.caller.toString();
-
-                if (userSockets.has(otherUserId)) {
-                    io.to(otherUserId).emit('call_ended', { callId, endReason });
-                }
-
-                // Confirm to sender
-                socket.emit('call_ended', { callId, endReason });
+                if (call) finishCall(callId);
+                const otherUserId = userId === callerId ? receiverId : callerId;
+                io.to(otherUserId).emit('call_ended', { callId, endReason });
+                socket.to(userId).emit('call_ended', { callId, endReason }); // my other devices
             } catch (error) {
                 console.error('Call end error:', error);
-                socket.emit('call_error', { error: 'Failed to end call' });
             }
         });
 
         // ==================== WebRTC SIGNALING ====================
+        // Only relayed between the two people in the call; the target comes from the server's
+        // own record of the call, not from what the client says.
+        const relayToPeer = (event, data, extra) => {
+            const call = activeCalls.get(data?.callId);
+            if (!call) return;
+            if (userId !== call.callerId && userId !== call.receiverId) return;
+            const target = userId === call.callerId ? call.receiverId : call.callerId;
+            io.to(target).emit(event, { callId: call.callId, senderId: userId, ...extra });
+        };
+        socket.on('webrtc_offer', (data) => relayToPeer('webrtc_offer', data, { offer: data?.offer }));
+        socket.on('webrtc_answer', (data) => relayToPeer('webrtc_answer', data, { answer: data?.answer }));
+        socket.on('webrtc_ice_candidate', (data) => relayToPeer('webrtc_ice_candidate', data, { candidate: data?.candidate }));
+        // Mute / camera on-off, so the other side can show it
+        socket.on('call_media_state', (data) => relayToPeer('call_media_state', data, { muted: !!data?.muted, cameraOff: !!data?.cameraOff }));
 
-        /**
-         * WebRTC Offer
-         */
-        socket.on('webrtc_offer', (data) => {
-            const { callId, offer, receiverId } = data;
-
-            if (userSockets.has(receiverId)) {
-                io.to(receiverId).emit('webrtc_offer', {
-                    callId,
-                    offer,
-                    senderId: userId,
-                });
-            }
-        });
-
-        /**
-         * WebRTC Answer
-         */
-        socket.on('webrtc_answer', (data) => {
-            const { callId, answer, callerId } = data;
-
-            if (userSockets.has(callerId)) {
-                io.to(callerId).emit('webrtc_answer', {
-                    callId,
-                    answer,
-                    senderId: userId,
-                });
-            }
-        });
-
-        /**
-         * WebRTC ICE Candidate
-         */
-        socket.on('webrtc_ice_candidate', (data) => {
-            const { callId, candidate, recipientId } = data;
-
-            if (userSockets.has(recipientId)) {
-                io.to(recipientId).emit('webrtc_ice_candidate', {
-                    callId,
-                    candidate,
-                    senderId: userId,
-                });
-            }
-        });
 
         // ==================== DISCONNECT ====================
 
@@ -407,6 +484,14 @@ const initializeSocketHandlers = (io) => {
                     // Update user offline status
                     updateUserOnlineStatus(userId, false);
 
+                    // In a call? Give them CALL_DROP_GRACE_MS to reconnect, then end it
+                    const callId = userCall.get(userId);
+                    if (callId && activeCalls.has(callId) && !dropTimers.has(userId)) {
+                        dropTimers.set(userId, setTimeout(() => {
+                            dropTimers.delete(userId);
+                            if (!userSockets.has(userId)) endDroppedCall(io, callId, userId);
+                        }, CALL_DROP_GRACE_MS));
+                    }
                     // Notify others
                     socket.broadcast.emit('user_offline', { userId });
                     console.log(`User totally offline: ${userId}`);

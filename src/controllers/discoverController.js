@@ -1,6 +1,7 @@
 
 
 const User = require("../models/User");
+const { isPaid, activePlan } = require("../utils/plan");
 const ConnectionRequest = require("../models/ConnectionRequest");
 
 /**
@@ -38,15 +39,19 @@ exports.getNewPeople = async (req, res) => {
   try {
     const currentUserId = req.user.id;
 
+    // People the current user has blocked are left out of the list
+    const me = await User.findById(currentUserId).select("blockedUsers");
+    const hiddenIds = [currentUserId, ...((me && me.blockedUsers) || [])];
+
     const users = await User.find({
-      _id: { $ne: currentUserId },
+      _id: { $nin: hiddenIds },
       isActive: true,
       profileCompleted: true,
       profilePicture: { $ne: "" },
     })
       .sort({ createdAt: -1 })
       .limit(10)
-      .select("name profilePicture city country createdAt");
+      .select("name profilePicture city country createdAt isCurrentlyOnline lastActive subscription");
 
     // Get connection statuses
     const userIds = users.map((u) => u._id);
@@ -61,6 +66,10 @@ exports.getNewPeople = async (req, res) => {
         location: `${u.city}, ${u.country}`,
         joinedAt: u.createdAt,
         connectionStatus: statusMap[u._id.toString()] || "none",
+        isOnline: u.isCurrentlyOnline,
+        lastActive: u.lastActive,
+        isVip: isPaid(u),
+        plan: activePlan(u),
       })),
     });
   } catch (error) {
@@ -138,20 +147,61 @@ exports.getSuggestions = async (req, res) => {
     const limit = 10;
     const skip = (page - 1) * limit;
 
-    const users = await User.find({
-      _id: { $ne: currentUser._id },
-      gender: currentUser.preferences.showMe === "everyone"
-        ? { $in: ["male", "female"] }
-        : currentUser.preferences.showMe,
-      age: {
-        $gte: currentUser.preferences.ageRange.min,
-        $lte: currentUser.preferences.ageRange.max,
-      },
+    // ── Optional filters (all additive; with no query values the list is unchanged) ──
+    const prefs = currentUser.preferences || {};
+    const prefAge = prefs.ageRange || {};
+    const clampAge = (v, fallback) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? Math.min(100, Math.max(18, Math.round(n))) : fallback;
+    };
+    let ageMin = clampAge(req.query.minAge, prefAge.min ?? 18);
+    let ageMax = clampAge(req.query.maxAge, prefAge.max ?? 50);
+    if (ageMin > ageMax) [ageMin, ageMax] = [ageMax, ageMin];
+
+    const showMe = prefs.showMe || "everyone";
+
+    const filter = {
+      // Leave out the current user and anyone they have blocked
+      _id: { $nin: [currentUser._id, ...(currentUser.blockedUsers || [])] },
+      gender: showMe === "everyone" ? { $in: ["male", "female"] } : showMe,
+      age: { $gte: ageMin, $lte: ageMax },
       isActive: true,
       isBlocked: false,
       profileCompleted: true,
       profilePicture: { $ne: "" },
-    })
+    };
+
+    // Interests: comma-separated list, matched without regard to letter case
+    const interestList = String(req.query.interests || "")
+      .split(",")
+      .map((x) => x.trim())
+      .filter(Boolean)
+      .slice(0, 12);
+    if (interestList.length > 0) {
+      const escapeRegex = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      filter.interests = {
+        $in: interestList.map((x) => new RegExp(`^${escapeRegex(x)}$`, "i")),
+      };
+    }
+
+    // Distance: only when the current user has a saved location
+    let distanceUnavailable = false;
+    const maxDistanceKm = Number(req.query.maxDistanceKm);
+    if (Number.isFinite(maxDistanceKm) && maxDistanceKm > 0) {
+      const coords = currentUser.location && currentUser.location.coordinates;
+      const hasLocation =
+        Array.isArray(coords) && coords.length === 2 && !(coords[0] === 0 && coords[1] === 0);
+      if (hasLocation) {
+        const km = Math.min(maxDistanceKm, 20000);
+        filter.location = {
+          $geoWithin: { $centerSphere: [[coords[0], coords[1]], km / 6378.1] },
+        };
+      } else {
+        distanceUnavailable = true;
+      }
+    }
+
+    const users = await User.find(filter)
       .skip(skip)
       .limit(limit)
       .sort({ createdAt: -1 })
@@ -161,12 +211,13 @@ exports.getSuggestions = async (req, res) => {
     const statusMap = await getConnectionStatuses(currentUser._id, userIds);
 
     // If current user has a subscription, sort VIP/subscribed users first
-    const isCurrentUserSubscribed = currentUser.subscription?.type && currentUser.subscription.type !== 'free';
+    // (an ended plan counts as Free)
+    const isCurrentUserSubscribed = isPaid(currentUser);
     let displayUsers = users;
     if (isCurrentUserSubscribed) {
       displayUsers = [...users].sort((a, b) => {
-        const aIsVip = a.subscription?.type && a.subscription.type !== 'free' ? 1 : 0;
-        const bIsVip = b.subscription?.type && b.subscription.type !== 'free' ? 1 : 0;
+        const aIsVip = isPaid(a) ? 1 : 0;
+        const bIsVip = isPaid(b) ? 1 : 0;
         return bIsVip - aIsVip; // VIP first
       });
     }
@@ -174,6 +225,7 @@ exports.getSuggestions = async (req, res) => {
     res.json({
       success: true,
       page,
+      distanceUnavailable,
       data: displayUsers.map((u) => ({
         id: u._id,
         name: u.name,
@@ -183,7 +235,8 @@ exports.getSuggestions = async (req, res) => {
         connectionStatus: statusMap[u._id.toString()] || "none",
         isOnline: u.isCurrentlyOnline,
         lastActive: u.lastActive,
-        isVip: u.subscription?.type && u.subscription.type !== 'free'
+        isVip: isPaid(u),
+        plan: activePlan(u),
       })),
     });
   } catch (error) {
@@ -321,4 +374,4 @@ exports.searchUsers = async (req, res) => {
       message: "Server error",
     });
   }
-};
+};

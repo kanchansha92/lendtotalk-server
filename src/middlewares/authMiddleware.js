@@ -28,7 +28,7 @@ exports.protect = async (req, res, next) => {
     }
 
     // Verify token
-    const decoded = jwt.verify(token, process.env.JWT_SECRET || 'fallback_secret_123');
+    const decoded = jwt.verify(token, process.env.JWT_SECRET);
 
     // Fetch user
     const user = await User.findById(decoded.id).select(
@@ -64,13 +64,23 @@ exports.protect = async (req, res, next) => {
     if (error.name === 'TokenExpiredError') {
       return res.status(401).json({
         success: false,
-        message: 'Token expired. Please login again.',
+        message: 'Your session has expired. Please log in again.',
       });
     }
 
-    return res.status(401).json({
+    if (error.name === 'JsonWebTokenError' || error.name === 'NotBeforeError') {
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid token',
+      });
+    }
+
+    // Anything else (e.g. the database is slow or unreachable) is the server's problem,
+    // not a bad login: answer "try again" so the app doesn't log the user out.
+    console.error('Auth check failed (server problem):', error.message);
+    return res.status(503).json({
       success: false,
-      message: 'Invalid token',
+      message: 'The server is busy. Please try again in a moment.',
     });
   }
 };
@@ -124,7 +134,7 @@ exports.checkSubscription = (requiredPlan) => {
     if (userLevel < requiredLevel) {
       return res.status(403).json({
         success: false,
-        message: `Requires ${requiredPlan} subscription`,
+        message: `This feature needs the ${requiredPlan} plan.`,
       });
     }
 
@@ -134,7 +144,7 @@ exports.checkSubscription = (requiredPlan) => {
     ) {
       return res.status(403).json({
         success: false,
-        message: 'Subscription expired',
+        message: 'Your plan has expired. Renew it to keep using this feature.',
       });
     }
 
@@ -149,4 +159,4 @@ exports.trackPresence = async (req, res, next) => {
     });
   }
   next();
-};
+};

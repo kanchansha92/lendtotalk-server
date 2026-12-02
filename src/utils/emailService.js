@@ -39,7 +39,7 @@ exports.sendEmail = async ({ to, subject, text, html }) => {
 // Email templates
 exports.getOTPEmailTemplate = (otp, userName) => {
   return {
-    subject: 'Your Verification Code - Lend 2 Talk',
+    subject: 'Your Lend2Talk verification code',
     html: `
       <!DOCTYPE html>
       <html>

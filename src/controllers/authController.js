@@ -2,25 +2,38 @@
 
 
 const User = require('../models/User');
+const { planInfo, countConnections } = require('../utils/plan');
 const ConnectionRequest = require('../models/ConnectionRequest');
 const jwt = require('jsonwebtoken');
 const bcrypt = require('bcryptjs');
 const { sendSMS } = require('../utils/smsService');
 const { otpMessage } = require('../utils/otpMessage');
-// const verifyGoogleToken = require('../utils/verifyGoogleToken');
-const verifyFacebookToken = require('../utils/verifyFacebookToken');
+const { verifyGoogleAccessToken, verifyFacebookAccessToken } = require('../utils/socialVerify');
+
+// Message shown when an email is already linked to another sign-in method
+const emailTakenMessage = (provider) => {
+  const names = { google: 'Google', facebook: 'Facebook' };
+  const name = names[provider];
+  return name
+    ? `This email is already linked to a ${name} account. Please log in with ${name}.`
+    : 'This email is already linked to an account. Please log in with your phone number.';
+};
 
 /* ================= CONSTANTS ================= */
 const OTP_EXPIRY = 10 * 60 * 1000; // 10 minutes
 const OTP_COOLDOWN = 30 * 1000;   // 30 seconds
 const MAX_ATTEMPTS = 5;
 
+// Codes are only shown (in replies and logs) while developing. On the live server
+// (NODE_ENV=production) real SMS are sent and codes never leave the server.
+// This is the same switch smsService uses to decide between a real SMS and a printed one.
+const isProduction = () => process.env.NODE_ENV === 'production';
+const devCode = (otp) => (isProduction() ? {} : { otp });
+
 /* ================= HELPERS ================= */
 const generateToken = (userId) => {
-  if (!process.env.JWT_SECRET) {
-    console.warn('JWT_SECRET is not defined in .env! Using fallback.');
-  }
-  return jwt.sign({ id: userId }, process.env.JWT_SECRET || 'fallback_secret_123', {
+  // JWT_SECRET is validated at startup (see index.js); never fall back to a hardcoded secret.
+  return jwt.sign({ id: userId }, process.env.JWT_SECRET, {
     expiresIn: process.env.JWT_EXPIRE || '7d',
   });
 };
@@ -100,18 +113,18 @@ exports.registerOTP = async (req, res) => {
     if (user.otpLastSentAt && Date.now() - user.otpLastSentAt < OTP_COOLDOWN) {
       return res.status(429).json({
         success: false,
-        message: 'Please wait before requesting another OTP',
+        message: 'Please wait a moment before requesting a new code.',
       });
     }
 
     const otp = generateOTP();
     user.otp = await hashOTP(otp);
-    user.otpPlain = otp; // Added for debugging per user request
+    if (!isProduction()) user.otpPlain = otp; // development only
     user.otpExpiry = Date.now() + OTP_EXPIRY;
     user.otpAttempts = 0;
     user.otpLastSentAt = Date.now();
 
-    console.log(`[DEBUG] Register OTP generated for user ${user._id}: ${otp}`);
+    if (!isProduction()) console.log(`[DEBUG] Register OTP generated for user ${user._id}: ${otp}`);
     await user.save();
     console.log(`[DEBUG] User saved after register OTP.`);
 
@@ -123,7 +136,7 @@ exports.registerOTP = async (req, res) => {
       });
     } catch (smsError) {
       console.error('SMS Send Error:', smsError);
-      if (process.env.NODE_ENV === 'development' || !process.env.SMS_API_KEY) {
+      if (!isProduction()) {
         // Fallback for development if SMS fails
         return res.json({
           success: true,
@@ -138,7 +151,7 @@ exports.registerOTP = async (req, res) => {
       message: 'OTP sent successfully',
       data: {
         userId: user._id,
-        otp: otp // Included for testing per user request. REMOVE IN PRODUCTION.
+        ...devCode(otp), // development only
       },
     });
   } catch (error) {
@@ -159,20 +172,25 @@ exports.verifyOTP = async (req, res) => {
     if (!user)
       return res.status(404).json({ success: false, message: 'User not found' });
 
+    // Guard: if there is no active OTP (e.g. already verified/cleared), bail out cleanly
+    // instead of letting bcrypt.compare(otp, undefined) throw a 500 further down.
+    if (!user.otp || !user.otpExpiry)
+      return res.status(400).json({ success: false, message: 'No active code. Please request a new one.' });
+
     if (user.otpExpiry < Date.now())
-      return res.status(400).json({ success: false, message: 'OTP expired' });
+      return res.status(400).json({ success: false, message: 'This code has expired. Please request a new one.' });
 
     if (user.otpAttempts >= MAX_ATTEMPTS)
       return res.status(403).json({
         success: false,
-        message: 'Too many attempts. Please resend OTP.',
+        message: 'Too many incorrect attempts. Please request a new code.',
       });
 
     const isValid = await bcrypt.compare(otp, user.otp);
     if (!isValid) {
       user.otpAttempts += 1;
       await user.save();
-      return res.status(400).json({ success: false, message: 'Invalid OTP' });
+      return res.status(400).json({ success: false, message: "That code isn't right. Please try again." });
     }
 
     user.otp = undefined;
@@ -219,18 +237,18 @@ exports.resendOTP = async (req, res) => {
     if (user.otpLastSentAt && Date.now() - user.otpLastSentAt < OTP_COOLDOWN)
       return res.status(429).json({
         success: false,
-        message: 'Please wait before requesting another OTP',
+        message: 'Please wait a moment before requesting a new code.',
       });
 
     const otp = generateOTP();
     user.otp = await hashOTP(otp);
-    user.otpPlain = otp; // Added for debugging
+    if (!isProduction()) user.otpPlain = otp; // development only
     user.otpExpiry = Date.now() + OTP_EXPIRY;
     user.otpAttempts = 0;
     user.otpResendCount += 1;
     user.otpLastSentAt = Date.now();
 
-    console.log(`[DEBUG] Resend OTP generated for user ${user._id}: ${otp}`);
+    if (!isProduction()) console.log(`[DEBUG] Resend OTP generated for user ${user._id}: ${otp}`);
     await user.save();
     console.log(`[DEBUG] User saved after resend OTP.`);
 
@@ -243,7 +261,7 @@ exports.resendOTP = async (req, res) => {
       success: true,
       message: 'OTP resent successfully',
       data: {
-        otp: otp // Included for testing per user request. REMOVE IN PRODUCTION.
+        ...devCode(otp), // development only
       }
     });
   } catch (error) {
@@ -272,7 +290,7 @@ exports.finalizeRegister = async (req, res) => {
     }
 
     if (!user.isVerified) {
-      return res.status(401).json({ success: false, message: 'Phone number not verified' });
+      return res.status(401).json({ success: false, message: 'Please verify your phone number first.' });
     }
 
     user.password = password;
@@ -346,22 +364,12 @@ exports.login = async (req, res) => {
       });
     }
 
-    // DEBUG LOGS (Delete after fixing)
-    console.log(`[DEBUG] Login Attempt: ${phone}`);
-    console.log(`[DEBUG] User ID: ${user._id}`);
-    console.log(`[DEBUG] Has Password in DB: ${!!user.password}`);
-    if (user.password) {
-      console.log(`[DEBUG] Stored Password starts with: ${user.password.substring(0, 4)}`);
-      console.log(`[DEBUG] Stored Password length: ${user.password.length}`);
-    }
-
     const isMatch = user.password ? await user.matchPassword(password) : false;
-    console.log(`[DEBUG] Password Match Result: ${isMatch}`);
 
     if (!isMatch) {
       return res.status(401).json({
         success: false,
-        message: 'Invalid credentials',
+        message: 'Incorrect phone number or password.',
       });
     }
 
@@ -461,17 +469,34 @@ exports.login = async (req, res) => {
 
 exports.googleLogin = async (req, res) => {
   try {
-    const { name, email, profilePicture, googleId } = req.body;
+    // The client sends the Google OAuth access token; we verify it server-side and
+    // derive the identity ourselves. Never trust a client-supplied email / googleId.
+    const { accessToken } = req.body;
 
-    // 1️⃣ Validate input
-    if (!email || !googleId) {
+    if (!accessToken) {
       return res.status(400).json({
         success: false,
-        message: "Email and Google ID are required",
+        message: "Google access token is required",
       });
     }
 
-    // 2️⃣ Find existing user by email
+    let googleProfile;
+    try {
+      googleProfile = await verifyGoogleAccessToken(accessToken);
+    } catch (verifyErr) {
+      console.error("Google token verification failed:", verifyErr.message);
+      return res.status(401).json({
+        success: false,
+        message: "Invalid Google token",
+      });
+    }
+
+    const email = googleProfile.email;
+    const googleId = googleProfile.id;
+    const name = googleProfile.name;
+    const profilePicture = googleProfile.picture;
+
+    // 2️⃣ Find existing user by (verified) email
     let user = await User.findOne({ email });
 
     // 3️⃣ If user exists via PHONE → link Google
@@ -489,7 +514,7 @@ exports.googleLogin = async (req, res) => {
     ) {
       return res.status(400).json({
         success: false,
-        message: `Email already registered via ${user.authProvider}`,
+        message: emailTakenMessage(user.authProvider),
       });
     }
 
@@ -523,7 +548,7 @@ exports.googleLogin = async (req, res) => {
     console.error("Google Login Error:", error);
     res.status(500).json({
       success: false,
-      message: "Internal server error",
+      message: "Something went wrong. Please try again.",
       error: error.message,
     });
   }
@@ -531,16 +556,41 @@ exports.googleLogin = async (req, res) => {
 
 exports.facebookLogin = async (req, res) => {
   try {
-    const { name, email, profilePicture, facebookId } = req.body;
+    // The client sends the Facebook OAuth access token; we verify it server-side.
+    const { accessToken } = req.body;
 
-    if (!email || !facebookId) {
+    if (!accessToken) {
       return res.status(400).json({
         success: false,
-        message: 'Email and Facebook ID are required',
+        message: 'Facebook access token is required',
       });
     }
 
-    let user = await User.findOne({ email });
+    let fbProfile;
+    try {
+      fbProfile = await verifyFacebookAccessToken(accessToken);
+    } catch (verifyErr) {
+      console.error('Facebook token verification failed:', verifyErr.message);
+      return res.status(401).json({
+        success: false,
+        message: 'Invalid Facebook token',
+      });
+    }
+
+    const email = fbProfile.email; // may be null — Facebook does not always return email
+    const facebookId = fbProfile.id;
+    const name = fbProfile.name;
+    const profilePicture = fbProfile.picture;
+
+    // Look up by email when available, otherwise by the verified Facebook id.
+    // (findOne({ email: null }) would match ANY user without an email — avoid that.)
+    let user = null;
+    if (email) {
+      user = await User.findOne({ email });
+    }
+    if (!user) {
+      user = await User.findOne({ socialId: facebookId, authProvider: 'facebook' });
+    }
 
     if (user) {
       // If user exists but registered via Phone, you can choose to link them 
@@ -548,7 +598,7 @@ exports.facebookLogin = async (req, res) => {
       if (user.authProvider !== 'facebook' && user.authProvider !== 'phone') {
         return res.status(400).json({
           success: false,
-          message: `This email is already associated with ${user.authProvider} login.`,
+          message: emailTakenMessage(user.authProvider),
         });
       }
 
@@ -595,7 +645,7 @@ exports.facebookLogin = async (req, res) => {
 exports.getMe = async (req, res) => {
   try {
     const userId = req.user.id;
-    const user = await User.findById(userId).select('-otp -otpExpiry');
+    const user = await User.findById(userId).select('-otp -otpExpiry -otpPlain -password -resetPasswordToken -resetPasswordExpiry');
     if (!user)
       return res.status(404).json({ success: false, message: 'User not found' });
 
@@ -610,10 +660,74 @@ exports.getMe = async (req, res) => {
     // Add connection count to the response
     const userData = user.toObject();
     userData.connection = connectionCount;
+    // Never send secrets to the app
+    for (const k of ['password', 'otp', 'otpPlain', 'otpExpiry', 'otpAttempts', 'resetPasswordToken', 'resetPasswordExpiry']) delete userData[k];
+
+    // Plan as it really is now: an ended plan is reported as Free (the stored record is not changed)
+    const info = planInfo(user);
+    if (info.expired) {
+      userData.subscription = { ...(userData.subscription || {}), type: 'free', expiredPlan: info.expiredPlan };
+    }
+    userData.planUsage = {
+      plan: info.plan,
+      limit: info.limit,
+      used: await countConnections(ConnectionRequest, userId),
+      endDate: info.expired ? null : info.endDate,
+      expiredPlan: info.expiredPlan,
+      expiredOn: info.expired ? info.endDate : null,
+    };
 
     res.json({ success: true, data: userData });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
+  }
+};
+
+/* ======================================================
+   REFRESH TOKEN (SESSION RENEWAL)
+   Takes the current token (valid, or expired for no more than 30 days) and returns a
+   fresh one, as long as the account still exists and is active and not blocked.
+====================================================== */
+const REFRESH_GRACE_MS = 30 * 24 * 60 * 60 * 1000;
+
+exports.refreshToken = async (req, res) => {
+  try {
+    const header = req.headers.authorization || '';
+    const token = header.startsWith('Bearer ') ? header.split(' ')[1] : null;
+    if (!token) {
+      return res.status(401).json({ success: false, message: 'Not authorized, token missing' });
+    }
+
+    let decoded;
+    try {
+      decoded = jwt.verify(token, process.env.JWT_SECRET, { ignoreExpiration: true });
+    } catch (e) {
+      return res.status(401).json({ success: false, message: 'Invalid token' });
+    }
+
+    if (!decoded || !decoded.id) {
+      return res.status(401).json({ success: false, message: 'Invalid token' });
+    }
+
+    if (decoded.exp && Date.now() > decoded.exp * 1000 + REFRESH_GRACE_MS) {
+      return res.status(401).json({ success: false, message: 'Your session has expired. Please log in again.' });
+    }
+
+    const user = await User.findById(decoded.id).select('isActive isBlocked');
+    if (!user) {
+      return res.status(401).json({ success: false, message: 'User not found' });
+    }
+    if (user.isBlocked) {
+      return res.status(403).json({ success: false, message: 'Account is blocked' });
+    }
+    if (!user.isActive) {
+      return res.status(403).json({ success: false, message: 'Account is deactivated' });
+    }
+
+    return res.json({ success: true, token: generateToken(user._id) });
+  } catch (error) {
+    console.error('Refresh Token Error:', error);
+    return res.status(500).json({ success: false, message: 'Server error' });
   }
 };
 
@@ -651,18 +765,18 @@ exports.forgotPassword = async (req, res) => {
     if (user.otpLastSentAt && Date.now() - user.otpLastSentAt < OTP_COOLDOWN) {
       return res.status(429).json({
         success: false,
-        message: 'Please wait before requesting another OTP',
+        message: 'Please wait a moment before requesting a new code.',
       });
     }
 
     const otp = generateOTP();
     user.otp = await hashOTP(otp);
-    user.otpPlain = otp; // Added for debugging
+    if (!isProduction()) user.otpPlain = otp; // development only
     user.otpExpiry = Date.now() + OTP_EXPIRY;
     user.otpAttempts = 0;
     user.otpLastSentAt = Date.now();
 
-    console.log(`[DEBUG] Forgot Password OTP generated for user ${user._id}: ${otp}`);
+    if (!isProduction()) console.log(`[DEBUG] Forgot Password OTP generated for user ${user._id}: ${otp}`);
     await user.save();
     console.log(`[DEBUG] User saved after forgot password.`);
 
@@ -674,7 +788,7 @@ exports.forgotPassword = async (req, res) => {
       });
     } catch (smsError) {
       console.error('SMS Send Error:', smsError);
-      if (process.env.NODE_ENV === 'development') {
+      if (!isProduction()) {
         return res.json({
           success: true,
           message: 'OTP generated (Dev Mode)',
@@ -688,7 +802,7 @@ exports.forgotPassword = async (req, res) => {
       message: 'Verification code sent to your phone',
       data: {
         userId: user._id,
-        otp: otp // Included for testing per user request. REMOVE IN PRODUCTION.
+        ...devCode(otp), // development only
       },
     });
   } catch (error) {
@@ -730,5 +844,29 @@ exports.resetPassword = async (req, res) => {
     });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
+  }
+};
+
+
+/* ======================================================
+   DELETE ACCOUNT (from the app)
+   Permanently deletes the signed-in user's account and data.
+   Body: { confirm: "DELETE" }
+====================================================== */
+exports.deleteAccount = async (req, res) => {
+  try {
+    if (String((req.body && req.body.confirm) || '').trim().toUpperCase() !== 'DELETE') {
+      return res.status(400).json({ success: false, message: 'Type DELETE to confirm.' });
+    }
+    const { deleteUserAndData } = require('../utils/accountDeletion');
+    const result = await deleteUserAndData(req.user._id || req.user.id, { io: req.app.get('io') });
+    if (!result.deleted) {
+      return res.status(404).json({ success: false, message: 'Account not found' });
+    }
+    console.log(`[account deletion] user ${req.user._id || req.user.id} deleted from the app`, result.counts);
+    return res.json({ success: true, message: 'Your account has been deleted.' });
+  } catch (error) {
+    console.error('Delete account error:', error);
+    return res.status(500).json({ success: false, message: "We couldn't delete your account. Please try again." });
   }
 };

@@ -1,6 +1,7 @@
 const ConnectionRequest = require("../models/ConnectionRequest");
 const Notification = require("../models/Notification");
 const User = require("../models/User");
+const { planInfo, countConnections, PLAN_NAMES } = require("../utils/plan");
 /* ================= SEND REQUEST ================= */
 exports.sendRequest = async (req, res) => {
   try {
@@ -17,7 +18,7 @@ exports.sendRequest = async (req, res) => {
     if (senderId === receiverId) {
       return res.status(400).json({
         success: false,
-        message: "You cannot send request to yourself",
+        message: "You can't send a request to yourself.",
       });
     }
 
@@ -29,33 +30,30 @@ exports.sendRequest = async (req, res) => {
     if (exists) {
       return res.status(400).json({
         success: false,
-        message: "Request already sent",
+        message: "You've already sent a request to this person.",
       });
     }
 
-    // ✅ FREE USER CONNECTION LIMIT CHECK
+    // ✅ CONNECTION LIMIT CHECK — every plan has a limit (Free 25, Basic 30, Premium 50, VIP 70).
+    // An ended plan counts as Free.
     const sender = await User.findById(senderId).select("subscription");
-    const isFreeUser = !sender?.subscription?.type || sender.subscription.type === "free";
-    console.log("[LIMIT CHECK] senderId:", senderId, "| isFreeUser:", isFreeUser, "| subscription:", sender?.subscription?.type);
-    if (isFreeUser) {
-      // Count ALL non-rejected connections (pending + accepted) in both directions
-      const connectionCount = await ConnectionRequest.countDocuments({
-        $or: [
-          { sender: senderId, status: { $in: ["pending", "accepted"] } },
-          { receiver: senderId, status: { $in: ["pending", "accepted"] } },
-        ],
+    const { plan, limit } = planInfo(sender);
+    const connectionCount = await countConnections(ConnectionRequest, senderId);
+    if (connectionCount >= limit) {
+      const name = PLAN_NAMES[plan];
+      return res.status(403).json({
+        success: false,
+        connectionLimitReached: true,
+        plan,
+        limit,
+        used: connectionCount,
+        message:
+          plan === "free"
+            ? `You've reached the free limit of ${limit} connections. Upgrade to connect with more people.`
+            : plan === "vip"
+              ? `You've reached the VIP limit of ${limit} connections.`
+              : `You've reached the ${name} limit of ${limit} connections. Upgrade to connect with more people.`,
       });
-      console.log("[LIMIT CHECK] connectionCount (pending+accepted):", connectionCount, "| limit: 5");
-      if (connectionCount >= 25) {
-        console.log("[LIMIT CHECK] ❌ BLOCKED — limit reached");
-        return res.status(403).json({
-          success: false,
-          connectionLimitReached: true,
-          message:
-            "You have reached the 25 connection limit for free accounts. Upgrade to connect with more people.",
-        });
-      }
-      console.log("[LIMIT CHECK] ✅ ALLOWED — under limit");
     }
 
     await ConnectionRequest.create({
@@ -106,9 +104,16 @@ exports.sendRequest = async (req, res) => {
 //   }
 // };
 
+// "X accepted your connection request" notifications are kept for this many days, then deleted
+const ACCEPTED_NOTIFICATION_DAYS = 15;
+
 exports.getNotifications = async (req, res) => {
   try {
     const userId = req.user.id;
+
+    // Clean up this user's old "accepted your request" notifications
+    const cutoff = new Date(Date.now() - ACCEPTED_NOTIFICATION_DAYS * 24 * 60 * 60 * 1000);
+    await Notification.deleteMany({ receiver: userId, type: "requestAccepted", createdAt: { $lt: cutoff } });
 
     const notifications = await Notification.find({
       receiver: userId,
@@ -322,7 +327,7 @@ exports.rejectRequest = async (req, res) => {
       sender: userId,
       receiver: request.sender._id,
       type: "unfollow",
-      message: `${request.receiver.name} rejected your request`,
+      message: `${request.receiver.name} declined your connection request`,
     });
 
     return res.status(200).json({

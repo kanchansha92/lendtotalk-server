@@ -19,6 +19,7 @@ router.post('/initiate', callController.initiateCall);
  * @access  Private
  */
 router.get('/history', callController.getCallHistory);
+router.get('/ice-servers', callController.getIceServers);
 
 /**
  * @route   PATCH /api/calls/:callId/end

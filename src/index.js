@@ -221,19 +221,35 @@ const presenceCleanup = require('../services/presenceCleanup');
 // const presenceCleanup = require('./services/presenceCleanup'); // ADD THIS
 
 dotenv.config();
-connectDB();
+
+// On a hosting service the server must run in production mode: only then are real SMS sent
+// and one-time codes kept out of replies and logs.
+if (process.env.RENDER && process.env.NODE_ENV !== 'production') {
+  console.warn('WARNING: NODE_ENV is not "production". SMS are not sent and one-time codes are shown in replies. Set NODE_ENV=production in the hosting settings.');
+}
+
+// Fail fast if the JWT secret is not configured — never fall back to a hardcoded secret
+if (!process.env.JWT_SECRET) {
+  console.error('FATAL: JWT_SECRET is not set. Refusing to start with an insecure fallback secret.');
+  process.exit(1);
+}
+
+// The database is connected before the server starts taking requests (see the end of this file)
 
 const app = express();
+
+// Behind a hosting proxy (for example Render) the client address arrives in X-Forwarded-For.
+// Trust one proxy hop so rate limits apply per client and not to everyone at once.
+app.set('trust proxy', 1);
 
 /* =========================
    BODY PARSER
 ========================= */
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
-app.use(cookieParser());
-// Increase the limit for incoming requests
+// Single registration with the intended 50mb limit. Registering express.json()
+// twice made the first (default ~100kb) limit win and silently reject large bodies.
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
+app.use(cookieParser());
 
 /* =========================
    CORS (MOBILE SAFE)
@@ -276,8 +292,11 @@ if (process.env.NODE_ENV === 'development') {
 ========================= */
 const { trackPresence } = require('./middlewares/authMiddleware');
 
-app.use('/api/auth', trackPresence, require('./routes/authRoutes'));
+// Sanitize BEFORE any route is mounted, otherwise /api/auth (mounted first)
+// handled the request and responded before sanitize ever ran — leaving every
+// auth endpoint open to NoSQL operator injection (e.g. {"phone":{"$ne":null}}).
 app.use(sanitize);
+app.use('/api/auth', trackPresence, require('./routes/authRoutes'));
 app.use('/api/onboarding', trackPresence, require('./routes/onboardingRoutes'));
 app.use("/api/discover", trackPresence, require("./routes/discoverRoutes"));
 app.use("/api/requests", trackPresence, require("./routes/requestRoutes"));
@@ -292,6 +311,13 @@ app.use("/api/subscription", trackPresence, require("./routes/subscriptionRoutes
 app.get('/health', (req, res) => {
   res.json({ success: true, message: 'Server running' });
 });
+
+/* =========================
+   PUBLIC WEB PAGES
+   Privacy, Terms, Refunds, Contact, About/pricing and web account deletion
+   (the links Google Play, the App Store and Razorpay ask for)
+========================= */
+app.use('/', require('./routes/publicPages'));
 
 /* =========================
    404 HANDLER
@@ -332,12 +358,19 @@ const io = new Server(server, {
 // Initialize socket handlers
 initializeSocketHandlers(io);
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`🚀 Server running on port ${PORT}`);
-  console.log(`✅ Socket.IO initialized`);
+// Share the socket server with the controllers so chat messages reach the other phone instantly
+app.set('io', io);
 
-  // START PRESENCE CLEANUP JOB
-  presenceCleanup.start();
+// Connect to the database first, then start taking requests. Otherwise requests that arrive
+// while the database is still connecting fail, and the app wrongly treats them as a bad login.
+connectDB().then(() => {
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`🚀 Server running on port ${PORT}`);
+    console.log(`✅ Socket.IO initialized`);
+
+    // START PRESENCE CLEANUP JOB
+    presenceCleanup.start();
+  });
 });
 
 /* =========================
@@ -373,4 +406,4 @@ process.on('unhandledRejection', (err) => {
 
 // Handle graceful shutdown signals
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
-process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
