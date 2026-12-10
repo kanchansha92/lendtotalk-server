@@ -1153,6 +1153,7 @@ const Message = require('../models/Message');
 const User = require('../models/User');
 const { planInfo, activePlan } = require('../utils/plan');
 const ConnectionRequest = require('../models/ConnectionRequest');
+const { searchRegex } = require('../utils/searchText');
 const cloudinary = require('../config/cloudinary');
 const streamifier = require('streamifier');
 const { sendPushToUser } = require('../utils/push');
@@ -1216,13 +1217,12 @@ function emitToUser(req, userId, event, payload) {
 exports.searchUnified = async (req, res) => {
     try {
         const userId = req.user._id;
-        const { query } = req.query;
+        // What was typed is matched as plain text (special characters are safe)
+        const regex = searchRegex(req.query.query);
 
-        if (!query || query.trim().length === 0) {
+        if (!regex) {
             return res.json({ success: true, users: [], messages: [] });
         }
-
-        const regex = new RegExp(query, 'i');
 
         // 1. Search Connections (Users)
         const connections = await ConnectionRequest.find({
@@ -1423,7 +1423,7 @@ exports.getOrCreateConversation = async (req, res) => {
         if (!isConnected) {
             return res.status(403).json({
                 success: false,
-                message: 'You must be connected with this user to start a conversation',
+                message: 'You need to be connected with this person to chat.',
                 needsConnection: true,
             });
         }
@@ -1528,7 +1528,7 @@ exports.sendTextMessage = async (req, res) => {
         if (!isConnected) {
             return res.status(403).json({
                 success: false,
-                message: 'You are no longer connected with this user',
+                message: 'You\'re no longer connected with this person, so you can\'t send messages.',
                 needsConnection: true,
             });
         }
@@ -1609,8 +1609,16 @@ exports.sendImageMessage = async (req, res) => {
         if (!isConnected) {
             return res.status(403).json({
                 success: false,
-                message: 'You are no longer connected with this user',
+                message: 'You\'re no longer connected with this person, so you can\'t send messages.',
                 needsConnection: true,
+            });
+        }
+
+        const blocked = await isBlocked(userId, otherParticipant);
+        if (blocked) {
+            return res.status(403).json({
+                success: false,
+                message: 'This message could not be sent because one of you has blocked the other',
             });
         }
 
@@ -1694,8 +1702,16 @@ exports.sendFileMessage = async (req, res) => {
         if (!isConnected) {
             return res.status(403).json({
                 success: false,
-                message: 'You are no longer connected with this user',
+                message: 'You\'re no longer connected with this person, so you can\'t send messages.',
                 needsConnection: true,
+            });
+        }
+
+        const blocked = await isBlocked(userId, otherParticipant);
+        if (blocked) {
+            return res.status(403).json({
+                success: false,
+                message: 'This message could not be sent because one of you has blocked the other',
             });
         }
 
@@ -1793,7 +1809,7 @@ exports.sendAudioMessage = async (req, res) => {
         if (!isReceiverVip) {
             return res.status(403).json({
                 success: false,
-                message: 'The receiver must also be a VIP member to receive voice notes.',
+                message: 'Voice notes can only be sent to other VIP members.',
             });
         }
 
@@ -1801,8 +1817,17 @@ exports.sendAudioMessage = async (req, res) => {
         if (!isConnected) {
             return res.status(403).json({
                 success: false,
-                message: 'You are no longer connected with this user',
+                message: 'You\'re no longer connected with this person, so you can\'t send messages.',
                 needsConnection: true,
+            });
+        }
+
+        // otherParticipantId is a populated user here, so pass its _id
+        const blocked = await isBlocked(userId, (otherParticipantId && otherParticipantId._id) || otherParticipantId);
+        if (blocked) {
+            return res.status(403).json({
+                success: false,
+                message: 'This message could not be sent because one of you has blocked the other',
             });
         }
 
@@ -1959,7 +1984,8 @@ exports.searchMessages = async (req, res) => {
     try {
         const userId = req.user._id;
         const { conversationId } = req.params;
-        const { query } = req.query;
+        // What was typed is matched as plain text (special characters are safe)
+        const regex = searchRegex(req.query.query);
 
         const conversation = await Conversation.findOne({
             _id: conversationId,
@@ -1970,10 +1996,14 @@ exports.searchMessages = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Conversation not found' });
         }
 
+        if (!regex) {
+            return res.json({ success: true, messages: [] });
+        }
+
         const messages = await Message.find({
             conversationId,
             messageType: 'text',
-            content: { $regex: query, $options: 'i' },
+            content: regex,
             isDeleted: false,
         })
             .populate('sender', 'name profilePicture')

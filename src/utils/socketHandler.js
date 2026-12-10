@@ -3,6 +3,8 @@ const User = require('../models/User');
 const Message = require('../models/Message');
 const Conversation = require('../models/Conversation');
 const CallSession = require('../models/CallSession');
+const ConnectionRequest = require('../models/ConnectionRequest');
+const { isBlockedBetween } = require('./blocks');
 
 // Store active socket connections
 const userSockets = new Map(); // userId -> Set(socketId)
@@ -156,6 +158,23 @@ const initializeSocketHandlers = (io) => {
                 );
                 if (!isParticipant) {
                     return socket.emit('message_error', { error: 'Not authorized for this conversation' });
+                }
+
+                // Same rules as the REST send routes: only connected people who haven't blocked each other
+                const otherId = conversation.participants.find((p) => p.toString() !== userId);
+                if (otherId) {
+                    const connected = await ConnectionRequest.exists({
+                        $or: [
+                            { sender: userId, receiver: otherId, status: 'accepted' },
+                            { sender: otherId, receiver: userId, status: 'accepted' },
+                        ],
+                    });
+                    if (!connected) {
+                        return socket.emit('message_error', { error: "You're no longer connected with this person, so you can't send messages." });
+                    }
+                    if (await isBlockedBetween(userId, otherId)) {
+                        return socket.emit('message_error', { error: 'This message could not be sent because one of you has blocked the other' });
+                    }
                 }
 
                 // Create message

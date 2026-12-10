@@ -32,7 +32,8 @@ exports.updateProfile = async (req, res) => {
     if (name) user.name = name.trim();
     if (email) user.email = email.toLowerCase().trim();
     if (profilePicture) user.profilePicture = profilePicture;
-    if (bio) user.bio = bio;
+    // Bio can be cleared: an empty string removes it (before, the old bio came back)
+    if (bio !== undefined && bio !== null) user.bio = String(bio).trim();
     if (gender) user.gender = gender;
     if (age) user.age = age;
     if (lookingFor) user.lookingFor = lookingFor;
@@ -41,12 +42,23 @@ exports.updateProfile = async (req, res) => {
       user.interests = interests;
     }
 
-    if (location) {
-      user.location = {
-        city: location.city || user.location?.city,
-        state: location.state || user.location?.state,
-        country: location.country || user.location?.country,
-      };
+    // City, state and country are their own fields on the user.
+    // `user.location` is the map position (GeoJSON Point with coordinates) and must not be
+    // overwritten here: the old code replaced it with { city, state, country }, which erased
+    // the coordinates and never stored the city.
+    if (location && typeof location === "object") {
+      for (const key of ["city", "state", "country"]) {
+        if (location[key] !== undefined && location[key] !== null) {
+          user[key] = String(location[key]).trim();
+        }
+      }
+    }
+
+    // Repair a map position that an earlier version of this screen erased, so the record
+    // stays valid for the map index. [0, 0] is the same default every new account starts with.
+    const coords = user.location && user.location.coordinates;
+    if (!Array.isArray(coords) || coords.length !== 2) {
+      user.location = { type: "Point", coordinates: [0, 0] };
     }
 
     await user.save();

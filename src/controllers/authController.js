@@ -38,6 +38,27 @@ const generateToken = (userId) => {
   });
 };
 
+// Short-lived sign-up pass, given out when a sign-up code is verified.
+// /finalize-register requires it, so only the person who received the code can set
+// the account's password. It is signed with its own key (derived from JWT_SECRET) and
+// has no "id" field, so it can never be used as a login token.
+const SIGNUP_TOKEN_EXPIRY = '30m';
+const signupSecret = () => `${process.env.JWT_SECRET}:signup`;
+const generateSignupToken = (userId) =>
+  jwt.sign({ sub: String(userId), purpose: 'signup' }, signupSecret(), {
+    expiresIn: SIGNUP_TOKEN_EXPIRY,
+  });
+// Returns the user ID the pass was issued for, or null if it is missing, invalid or expired.
+const readSignupToken = (token) => {
+  if (!token || typeof token !== 'string') return null;
+  try {
+    const decoded = jwt.verify(token, signupSecret());
+    return decoded && decoded.purpose === 'signup' && decoded.sub ? String(decoded.sub) : null;
+  } catch {
+    return null;
+  }
+};
+
 const generateOTP = () =>
   Math.floor(100000 + Math.random() * 900000).toString();
 
@@ -63,7 +84,7 @@ exports.checkPhone = async (req, res) => {
       return res.json({
         success: true,
         exists: true,
-        message: 'Phone number is already registered',
+        message: 'This number is already registered. Please log in instead.',
       });
     }
 
@@ -95,7 +116,7 @@ exports.registerOTP = async (req, res) => {
     if (existingUser && existingUser.isVerified) {
       return res.status(400).json({
         success: false,
-        message: 'An account with this phone number already exists',
+        message: 'This number is already registered. Please log in instead.',
       });
     }
 
@@ -198,6 +219,7 @@ exports.verifyOTP = async (req, res) => {
     user.otpAttempts = 0;
 
     let resetPasswordToken = undefined;
+    let signupToken = undefined;
     if (flow === 'reset') {
       const crypto = require('crypto');
       resetPasswordToken = crypto.randomBytes(20).toString('hex');
@@ -206,6 +228,7 @@ exports.verifyOTP = async (req, res) => {
     } else {
       user.isVerified = true;
       user.registrationStep = 'name_entry';
+      signupToken = generateSignupToken(user._id);
     }
 
     await user.save();
@@ -216,6 +239,7 @@ exports.verifyOTP = async (req, res) => {
       data: {
         userId: user._id,
         resetPasswordToken,
+        signupToken,
       },
     });
   } catch (error) {
@@ -278,10 +302,20 @@ exports.resendOTP = async (req, res) => {
 ====================================================== */
 exports.finalizeRegister = async (req, res) => {
   try {
-    const { userId, password } = req.body;
+    const { userId, password, signupToken } = req.body;
 
     if (!userId || !password) {
       return res.status(400).json({ success: false, message: 'User ID and password are required' });
+    }
+
+    // Security: only the person who just verified the sign-up code may set the password.
+    // The pass from /verify-otp must be present, valid, unexpired and issued for this user.
+    const tokenUserId = readSignupToken(signupToken);
+    if (!tokenUserId || tokenUserId !== String(userId)) {
+      return res.status(401).json({
+        success: false,
+        message: 'This sign-up step has expired. Please go back and request a new code.',
+      });
     }
 
     const user = await User.findById(userId).select('+password');
@@ -360,7 +394,7 @@ exports.login = async (req, res) => {
     if (!user) {
       return res.status(404).json({
         success: false,
-        message: 'No account found with this phone number',
+        message: 'No account found with this number. Please check it or sign up.',
       });
     }
 
@@ -718,10 +752,10 @@ exports.refreshToken = async (req, res) => {
       return res.status(401).json({ success: false, message: 'User not found' });
     }
     if (user.isBlocked) {
-      return res.status(403).json({ success: false, message: 'Account is blocked' });
+      return res.status(403).json({ success: false, message: 'This account has been blocked.' });
     }
     if (!user.isActive) {
-      return res.status(403).json({ success: false, message: 'Account is deactivated' });
+      return res.status(403).json({ success: false, message: 'This account has been deactivated.' });
     }
 
     return res.json({ success: true, token: generateToken(user._id) });
@@ -757,7 +791,7 @@ exports.forgotPassword = async (req, res) => {
     if (!user) {
       return res.status(404).json({
         success: false,
-        message: 'No account found with this phone number',
+        message: 'No account found with this number. Please check it or sign up.',
       });
     }
 
@@ -814,6 +848,66 @@ exports.forgotPassword = async (req, res) => {
 /* ======================================================
    RESET PASSWORD
 ===================================================== */
+/* ======================================================
+   CHANGE PASSWORD (logged in)
+   Needs the current password, so a phone left unlocked can't be used to take over
+   the account. The new password follows the same rules as sign-up.
+====================================================== */
+const PASSWORD_RULES_MESSAGE =
+  'Your new password needs at least 8 characters, with an uppercase letter, a lowercase letter, a number and a special character.';
+const isStrongPassword = (p) =>
+  typeof p === 'string' &&
+  p.length >= 8 &&
+  p.length <= 128 &&
+  /[A-Z]/.test(p) &&
+  /[a-z]/.test(p) &&
+  /[0-9]/.test(p) &&
+  /[^A-Za-z0-9]/.test(p);
+
+exports.changePassword = async (req, res) => {
+  try {
+    const { currentPassword, newPassword } = req.body || {};
+
+    if (!currentPassword || !newPassword) {
+      return res.status(400).json({ success: false, message: 'Enter your current password and a new password.' });
+    }
+    if (!isStrongPassword(newPassword)) {
+      return res.status(400).json({ success: false, message: PASSWORD_RULES_MESSAGE });
+    }
+
+    const user = await User.findById(req.user._id).select('+password');
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'Account not found.' });
+    }
+    if (!user.password) {
+      return res.status(400).json({
+        success: false,
+        message: "Your account signs in with Google or Facebook, so it doesn't have a password to change.",
+      });
+    }
+
+    // 400 (not 401) so the app doesn't treat a wrong password as an expired session
+    const currentOk = await user.matchPassword(String(currentPassword));
+    if (!currentOk) {
+      return res.status(400).json({ success: false, message: 'Your current password is incorrect.' });
+    }
+    if (await user.matchPassword(newPassword)) {
+      return res.status(400).json({ success: false, message: 'Your new password must be different from your current one.' });
+    }
+
+    user.password = newPassword; // hashed by the pre-save hook in the User model
+    // Any reset code that was still waiting can no longer be used
+    user.resetPasswordToken = undefined;
+    user.resetPasswordExpiry = undefined;
+    await user.save();
+
+    res.json({ success: true, message: 'Your password has been changed.' });
+  } catch (error) {
+    console.error('Change password error:', error.message);
+    res.status(500).json({ success: false, message: "Couldn't change your password. Please try again." });
+  }
+};
+
 exports.resetPassword = async (req, res) => {
   try {
     const { resetPasswordToken, newPassword } = req.body;
@@ -828,7 +922,7 @@ exports.resetPassword = async (req, res) => {
     }).select('+password');
 
     if (!user) {
-      return res.status(400).json({ success: false, message: 'Invalid or expired reset token' });
+      return res.status(400).json({ success: false, message: 'This reset code has expired. Please start again.' });
     }
 
     // Update password
@@ -840,7 +934,7 @@ exports.resetPassword = async (req, res) => {
 
     res.json({
       success: true,
-      message: 'Password reset successfully. You can now login with your new password.',
+      message: 'Your password has been reset. You can now log in with your new password.',
     });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });

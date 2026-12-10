@@ -46,7 +46,7 @@ exports.protect = async (req, res, next) => {
     if (user.isBlocked) {
       return res.status(403).json({
         success: false,
-        message: 'Account is blocked',
+        message: 'This account has been blocked.',
         reason: user.blockedReason,
       });
     }
@@ -54,7 +54,7 @@ exports.protect = async (req, res, next) => {
     if (!user.isActive) {
       return res.status(403).json({
         success: false,
-        message: 'Account is deactivated',
+        message: 'This account has been deactivated.',
       });
     }
 

@@ -26,7 +26,7 @@ exports.initiatePayment = async (req, res) => {
         if (!plan || !Object.prototype.hasOwnProperty.call(PLAN_PRICES, plan)) {
             return res.status(400).json({
                 success: false,
-                message: 'Unknown subscription plan'
+                message: 'Please choose a valid plan.'
             });
         }
 
@@ -91,7 +91,7 @@ exports.confirmPayment = async (req, res) => {
         if (generated_signature !== razorpay_signature) {
             return res.status(400).json({
                 success: false,
-                message: 'Invalid payment signature'
+                message: "We couldn't verify this payment. Please contact us before paying again."
             });
         }
 

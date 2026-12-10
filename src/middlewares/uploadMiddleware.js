@@ -27,7 +27,7 @@ const imageFilter = (req, file, cb) => {
   if (ALLOWED_IMAGE_TYPES.includes(file.mimetype)) {
     cb(null, true);
   } else {
-    cb(new Error('Invalid image type. Only JPEG, PNG, GIF, and WebP are allowed.'), false);
+    cb(new Error("This photo type isn't supported. Please use a JPG, PNG, GIF or WebP photo."), false);
   }
 };
 
@@ -36,7 +36,7 @@ const fileFilter = (req, file, cb) => {
   if (ALLOWED_FILE_TYPES.includes(file.mimetype)) {
     cb(null, true);
   } else {
-    cb(new Error('Invalid file type. Only PDF, DOC, DOCX, XLS, XLSX, TXT, ZIP, and RAR are allowed.'), false);
+    cb(new Error("This file type isn't supported. You can send PDF, Word, Excel, text, ZIP and RAR files."), false);
   }
 };
 

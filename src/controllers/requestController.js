@@ -2,6 +2,7 @@ const ConnectionRequest = require("../models/ConnectionRequest");
 const Notification = require("../models/Notification");
 const User = require("../models/User");
 const { planInfo, countConnections, PLAN_NAMES } = require("../utils/plan");
+const { blockStatus, getHiddenUserIds } = require("../utils/blocks");
 /* ================= SEND REQUEST ================= */
 exports.sendRequest = async (req, res) => {
   try {
@@ -19,6 +20,21 @@ exports.sendRequest = async (req, res) => {
       return res.status(400).json({
         success: false,
         message: "You can't send a request to yourself.",
+      });
+    }
+
+    // No requests when either person has blocked the other
+    const { iBlocked, blockedMe } = await blockStatus(senderId, receiverId);
+    if (iBlocked) {
+      return res.status(403).json({
+        success: false,
+        message: "You've blocked this person. Unblock them to send a request.",
+      });
+    }
+    if (blockedMe) {
+      return res.status(403).json({
+        success: false,
+        message: "You can't send a request to this person.",
       });
     }
 
@@ -323,12 +339,9 @@ exports.rejectRequest = async (req, res) => {
     request.status = "rejected";
     await request.save();
 
-    await Notification.create({
-      sender: userId,
-      receiver: request.sender._id,
-      type: "unfollow",
-      message: `${request.receiver.name} declined your connection request`,
-    });
+    // The sender is not told about a decline (like most dating and social apps):
+    // it spares hurt feelings and avoids drawing attention from someone who was turned down.
+    // Their view of the profile simply shows "Connect" again.
 
     return res.status(200).json({
       success: true,
@@ -348,9 +361,12 @@ exports.getIncomingRequests = async (req, res) => {
   try {
     const userId = req.user.id;
 
+    // Requests from people blocked either way are left out (the records are kept)
+    const hiddenIds = await getHiddenUserIds(userId);
     const requests = await ConnectionRequest.find({
       receiver: userId,
       status: "pending",
+      sender: { $nin: hiddenIds },
     })
       .populate("sender", "name profilePicture bio")
       .sort({ createdAt: -1 });

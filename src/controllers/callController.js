@@ -3,6 +3,7 @@ const Conversation = require('../models/Conversation');
 const User = require('../models/User');
 const ConnectionRequest = require('../models/ConnectionRequest');
 const crypto = require('crypto');
+const { isBlockedBetween } = require('../utils/blocks');
 
 /**
  * Helper function to check if two users are connected
@@ -55,7 +56,15 @@ exports.initiateCall = async (req, res) => {
         if (!isConnected) {
             return res.status(403).json({
                 success: false,
-                message: 'You must be connected with this user to start a call',
+                message: 'You need to be connected with this person to call them.',
+            });
+        }
+
+        // No calls when either person has blocked the other
+        if (await isBlockedBetween(userId, receiverId)) {
+            return res.status(403).json({
+                success: false,
+                message: "You can't call this person.",
             });
         }
 

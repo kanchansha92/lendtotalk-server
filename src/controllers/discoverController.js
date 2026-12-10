@@ -3,6 +3,8 @@
 const User = require("../models/User");
 const { isPaid, activePlan } = require("../utils/plan");
 const ConnectionRequest = require("../models/ConnectionRequest");
+const { getHiddenUserIds, blockStatus } = require("../utils/blocks");
+const { searchRegex } = require("../utils/searchText");
 
 /**
  * Helper function to get connection status for multiple users
@@ -17,14 +19,14 @@ async function getConnectionStatuses(currentUserId, userIds) {
 
   const statusMap = {};
 
+  // A declined request counts as "pending" here, so the sender keeps seeing "Request Pending"
+  // and never learns about the decline. If two people have more than one request between them,
+  // "accepted" wins.
   requests.forEach((req) => {
-    if (req.sender.toString() === currentUserId.toString()) {
-      // Current user sent the request
-      statusMap[req.receiver.toString()] = req.status === "accepted" ? "accepted" : "pending";
-    } else {
-      // Current user received the request
-      statusMap[req.sender.toString()] = req.status === "accepted" ? "accepted" : "pending";
-    }
+    const otherId =
+      req.sender.toString() === currentUserId.toString() ? req.receiver.toString() : req.sender.toString();
+    const status = req.status === "accepted" ? "accepted" : "pending";
+    if (statusMap[otherId] !== "accepted") statusMap[otherId] = status;
   });
 
   return statusMap;
@@ -39,9 +41,8 @@ exports.getNewPeople = async (req, res) => {
   try {
     const currentUserId = req.user.id;
 
-    // People the current user has blocked are left out of the list
-    const me = await User.findById(currentUserId).select("blockedUsers");
-    const hiddenIds = [currentUserId, ...((me && me.blockedUsers) || [])];
+    // People blocked either way (by me, or who blocked me) are left out of the list
+    const hiddenIds = [currentUserId, ...(await getHiddenUserIds(currentUserId))];
 
     const users = await User.find({
       _id: { $nin: hiddenIds },
@@ -91,27 +92,38 @@ exports.getUserProfile = async (req, res) => {
       "name bio interests city country age profilePicture"
     );
 
+    // If this person has blocked the viewer, their profile can't be opened.
+    // (The viewer can still open a profile they blocked themselves, e.g. from a chat.)
+    if (user && (await blockStatus(currentUserId, userId)).blockedMe) {
+      return res.status(404).json({ success: false, message: "User not found" });
+    }
+
     if (!user) {
       return res.status(404).json({ success: false, message: "User not found" });
     }
 
-    // Check ANY connection (pending / accepted / rejected)
-    const connection = await ConnectionRequest.findOne({
+    // Every request between the two people (there can be one in each direction)
+    const connections = await ConnectionRequest.find({
       $or: [
         { sender: currentUserId, receiver: userId },
         { sender: userId, receiver: currentUserId },
       ],
-    });
+    }).select("sender receiver status");
 
+    // accepted → "accepted"; pending → "pending".
+    // A declined request still shows "pending" to the person who SENT it, so they never learn
+    // about the decline (and can't send again). The person who declined sees "none", so they can
+    // still send a request themselves later. "accepted" wins over everything.
     let connectionStatus = "none";
-
-    if (connection) {
-      connectionStatus = connection.status; // pending | accepted | rejected
-    }
-    // ✅ ADD THIS BLOCK HERE
-    // If rejected, treat as no connection (allow resend)
-    if (connection?.status === "rejected") {
-      connectionStatus = "none";
+    for (const c of connections) {
+      const iSent = c.sender.toString() === currentUserId.toString();
+      const status =
+        c.status === "accepted" ? "accepted"
+          : c.status === "pending" || iSent ? "pending"
+            : "none";
+      if (status === "accepted" || (status === "pending" && connectionStatus === "none")) {
+        connectionStatus = status;
+      }
     }
 
     res.json({
@@ -161,8 +173,8 @@ exports.getSuggestions = async (req, res) => {
     const showMe = prefs.showMe || "everyone";
 
     const filter = {
-      // Leave out the current user and anyone they have blocked
-      _id: { $nin: [currentUser._id, ...(currentUser.blockedUsers || [])] },
+      // Leave out the current user and anyone blocked either way (by them, or who blocked them)
+      _id: { $nin: [currentUser._id, ...(await getHiddenUserIds(currentUser._id))] },
       gender: showMe === "everyone" ? { $in: ["male", "female"] } : showMe,
       age: { $gte: ageMin, $lte: ageMax },
       isActive: true,
@@ -333,19 +345,22 @@ exports.getSuggestions = async (req, res) => {
 exports.searchUsers = async (req, res) => {
   try {
     const currentUserId = req.user.id;
-    const { query } = req.query;
+    // What was typed is matched as plain text (special characters are safe)
+    const rx = searchRegex(req.query.query);
 
-    if (!query || query.trim().length === 0) {
+    if (!rx) {
       return res.json({ success: true, data: [] });
     }
 
+    // People blocked either way don't appear in search
+    const hiddenIds = [currentUserId, ...(await getHiddenUserIds(currentUserId))];
     const users = await User.find({
-      _id: { $ne: currentUserId },
+      _id: { $nin: hiddenIds },
       isActive: true,
       $or: [
-        { name: { $regex: query, $options: "i" } },
-        { city: { $regex: query, $options: "i" } },
-        { country: { $regex: query, $options: "i" } },
+        { name: rx },
+        { city: rx },
+        { country: rx },
       ],
     })
       .limit(20)
