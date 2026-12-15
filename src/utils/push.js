@@ -8,14 +8,21 @@ const expo = new Expo();
  * Safe to call with a user that has no token — it just no-ops.
  *
  * @param {object} user  A User document (must contain pushToken)
- * @param {object} opts  { title, body, data }
+ * @param {object} opts  { title, body, data, channelId, ttl, silent }
+ *   silent: true sends a data-only push (nothing is shown; the app's own code handles it,
+ *   e.g. "stop ringing" after the caller hangs up).
  */
-async function sendPushToUser(user, { title, body, data, channelId, ttl } = {}) {
+async function sendPushToUser(user, { title, body, data, channelId, ttl, silent } = {}) {
     const token = user?.pushToken;
     if (!token || !Expo.isExpoPushToken(token)) return;
 
     try {
-        const messages = [{
+        const messages = silent ? [{
+            to: token,
+            data: data || {},
+            priority: 'high',
+            ...(ttl ? { ttl } : {}),
+        }] : [{
             to: token,
             sound: 'default',
             title,

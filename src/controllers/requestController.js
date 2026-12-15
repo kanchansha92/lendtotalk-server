@@ -4,6 +4,37 @@ const User = require("../models/User");
 const { planInfo, countConnections, PLAN_NAMES } = require("../utils/plan");
 const { blockStatus, getHiddenUserIds } = require("../utils/blocks");
 /* ================= SEND REQUEST ================= */
+/**
+ * Two people who want to connect with each other are connected straight away:
+ * the other person's request is accepted, any duplicate request from me is removed,
+ * and they get the usual "accepted your request" notification.
+ */
+async function connectViaRequest(request, me, otherId) {
+  await ConnectionRequest.updateOne(
+    { _id: request._id, status: { $ne: "accepted" } },
+    { $set: { status: "accepted" } }
+  );
+  await ConnectionRequest.deleteMany({
+    _id: { $ne: request._id },
+    sender: me._id,
+    receiver: otherId,
+    status: { $in: ["pending", "rejected"] },
+  });
+  await Notification.create({
+    sender: me._id,
+    receiver: otherId,
+    type: "requestAccepted",
+    message: `${me.name || "Someone"} accepted your connection request`,
+  });
+}
+
+const connectedReply = (res, otherName) =>
+  res.status(200).json({
+    success: true,
+    connected: true,
+    message: otherName ? `You're now connected with ${otherName}.` : "You're now connected.",
+  });
+
 exports.sendRequest = async (req, res) => {
   try {
     const senderId = req.user.id;
@@ -38,11 +69,31 @@ exports.sendRequest = async (req, res) => {
       });
     }
 
+    // Has the other person already sent me a request?
+    const reverse = await ConnectionRequest.findOne({ sender: receiverId, receiver: senderId });
+    if (reverse && reverse.status === "accepted") {
+      return res.status(200).json({ success: true, connected: true, message: "You're already connected." });
+    }
+    const me = await User.findById(senderId).select("name subscription");
+    const other = await User.findById(receiverId).select("name");
+    if (!other) {
+      return res.status(404).json({ success: false, message: "User not found" });
+    }
+    if (reverse && reverse.status === "pending") {
+      // They asked first: connect now instead of creating a second request.
+      // (Their pending request already counts towards both limits, so no limit check.)
+      await connectViaRequest(reverse, me, receiverId);
+      return connectedReply(res, other.name);
+    }
+
     const exists = await ConnectionRequest.findOne({
       sender: senderId,
       receiver: receiverId,
     });
 
+    if (exists && exists.status === "accepted") {
+      return res.status(200).json({ success: true, connected: true, message: "You're already connected." });
+    }
     if (exists) {
       return res.status(400).json({
         success: false,
@@ -52,8 +103,7 @@ exports.sendRequest = async (req, res) => {
 
     // ✅ CONNECTION LIMIT CHECK — every plan has a limit (Free 25, Basic 30, Premium 50, VIP 70).
     // An ended plan counts as Free.
-    const sender = await User.findById(senderId).select("subscription");
-    const { plan, limit } = planInfo(sender);
+    const { plan, limit } = planInfo(me);
     const connectionCount = await countConnections(ConnectionRequest, senderId);
     if (connectionCount >= limit) {
       const name = PLAN_NAMES[plan];
@@ -72,10 +122,50 @@ exports.sendRequest = async (req, res) => {
       });
     }
 
-    await ConnectionRequest.create({
-      sender: senderId,
-      receiver: receiverId,
+    if (reverse && reverse.status === "rejected") {
+      // I declined them earlier and now want to connect: their request is still there
+      // (they still see "Request Pending"), so accept it instead of making a new one.
+      await connectViaRequest(reverse, me, receiverId);
+      return connectedReply(res, other.name);
+    }
+
+    let created;
+    try {
+      created = await ConnectionRequest.create({
+        sender: senderId,
+        receiver: receiverId,
+      });
+    } catch (e) {
+      if (e && e.code === 11000) {
+        // The same request sent twice at once (double tap)
+        return res.status(400).json({ success: false, message: "You've already sent a request to this person." });
+      }
+      throw e;
+    }
+
+    // Both people sent a request at the same moment: keep the earlier one as the connection
+    // and remove the later one. Both requests resolve the same way, whichever finishes first.
+    const crossed = await ConnectionRequest.findOne({
+      sender: receiverId,
+      receiver: senderId,
+      status: { $in: ["pending", "accepted"] },
     });
+    if (crossed) {
+      if (crossed.status === "pending") {
+        const [keep, drop] = [created, crossed].sort(
+          (a, b) => (new Date(a.createdAt) - new Date(b.createdAt)) || String(a._id).localeCompare(String(b._id))
+        );
+        await ConnectionRequest.updateOne({ _id: keep._id, status: "pending" }, { $set: { status: "accepted" } });
+        await ConnectionRequest.deleteOne({ _id: drop._id, status: "pending" });
+        await Notification.create({
+          sender: senderId,
+          receiver: receiverId,
+          type: "requestAccepted",
+          message: `${me.name || "Someone"} accepted your connection request`,
+        });
+      }
+      return connectedReply(res, other.name);
+    }
 
     return res.status(201).json({
       success: true,

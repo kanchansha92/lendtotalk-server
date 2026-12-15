@@ -3,7 +3,15 @@ const router = express.Router();
 const callController = require('../controllers/callController');
 const { protect } = require('../middlewares/authMiddleware');
 
-// All routes require authentication
+/**
+ * @route   POST /api/calls/:callId/decline-from-notification
+ * @desc    "Decline" on Android's full-screen call screen (app closed). Uses the call's
+ *          one-time decline pass from the push instead of a login, so it comes before protect.
+ * @access  Public (decline pass)
+ */
+router.post('/:callId/decline-from-notification', callController.declineFromNotification);
+
+// All other routes require authentication
 router.use(protect);
 
 /**

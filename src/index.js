@@ -245,10 +245,14 @@ app.set('trust proxy', 1);
 /* =========================
    BODY PARSER
 ========================= */
-// Single registration with the intended 50mb limit. Registering express.json()
-// twice made the first (default ~100kb) limit win and silently reject large bodies.
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ limit: '50mb', extended: true }));
+// Registered once (registering express.json() twice made the first limit win).
+// 1 MB is far more than any normal request needs (the largest is a long chat message, a few KB).
+// Photos, files and voice notes don't count: they go through the upload routes (multer),
+// which have their own size limits. The old 50 MB limit let anyone tie the server up with
+// huge requests.
+const BODY_LIMIT = '1mb';
+app.use(express.json({ limit: BODY_LIMIT }));
+app.use(express.urlencoded({ limit: BODY_LIMIT, extended: true }));
 app.use(cookieParser());
 
 /* =========================

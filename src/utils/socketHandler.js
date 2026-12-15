@@ -1,10 +1,11 @@
 const jwt = require('jsonwebtoken');
+const crypto = require('crypto');
 const User = require('../models/User');
 const Message = require('../models/Message');
 const Conversation = require('../models/Conversation');
 const CallSession = require('../models/CallSession');
 const ConnectionRequest = require('../models/ConnectionRequest');
-const { isBlockedBetween } = require('./blocks');
+const { isBlockedBetween, canShowTyping } = require('./blocks');
 
 // Store active socket connections
 const userSockets = new Map(); // userId -> Set(socketId)
@@ -17,6 +18,64 @@ const CALL_DROP_GRACE_MS = Number(process.env.CALL_DROP_GRACE_MS) || 20000;  // 
 const activeCalls = new Map(); // callId -> { callId, callerId, receiverId, callType, caller, status, ringTimer }
 const userCall = new Map();    // userId -> callId they're in (ringing or ongoing)
 const dropTimers = new Map();  // userId -> timer started when their last socket dropped
+let ioRef = null;              // set in initializeSocketHandlers (used by the "Decline" button on Android's call screen)
+
+// ── "Decline" from the Android full-screen call screen (app closed) ──
+// The incoming-call push carries a one-time "decline pass" for that call and person only, so the
+// phone can decline without opening the app or holding a login token. It expires shortly after
+// the call would stop ringing anyway.
+const DECLINE_PASS_TTL_MS = RING_TIMEOUT_MS + 60 * 1000;
+const declineSecret = () => `${process.env.JWT_SECRET}:call-decline`;
+const declineSignature = (callId, receiverId, exp) =>
+    crypto.createHmac('sha256', declineSecret()).update(`${callId}.${receiverId}.${exp}`).digest('hex');
+const makeDeclinePass = (callId, receiverId) => {
+    const exp = Date.now() + DECLINE_PASS_TTL_MS;
+    return `${exp}.${declineSignature(callId, receiverId, exp)}`;
+};
+const checkDeclinePass = (pass, callId, receiverId) => {
+    if (typeof pass !== 'string' || !/^\d+\.[0-9a-f]{64}$/.test(pass)) return false;
+    const [expText, sig] = pass.split('.');
+    const exp = Number(expText);
+    if (!Number.isFinite(exp) || exp < Date.now()) return false;
+    const expected = Buffer.from(declineSignature(callId, receiverId, exp), 'hex');
+    const given = Buffer.from(sig, 'hex');
+    return given.length === expected.length && crypto.timingSafeEqual(given, expected);
+};
+
+/** Tell a phone that was rung by push (app closed) to stop ringing. Nothing is shown. */
+const stopRingingByPush = async (receiverId, callId) => {
+    if (userSockets.has(receiverId)) return; // the app is open: it already got the socket event
+    try {
+        const receiver = await User.findById(receiverId).select('pushToken');
+        sendPushToUser(receiver, { silent: true, data: { type: 'call_cancelled', callId }, ttl: 120 });
+    } catch (e) {
+        console.error('Stop ringing push error:', e.message);
+    }
+};
+
+/**
+ * Decline a ringing call from the Android call screen (REST: POST /api/calls/:callId/decline-from-notification).
+ * Returns { ok, status }.
+ */
+const declineCallFromNotification = async (callId, pass) => {
+    const call = activeCalls.get(callId);
+    if (!call) {
+        // Already over (answered elsewhere, cancelled, missed): nothing to do, but the pass must still be real
+        const session = await CallSession.findOne({ callId }).select('receiver');
+        if (!session || !checkDeclinePass(pass, callId, session.receiver.toString())) return { ok: false, status: 403 };
+        return { ok: true, status: 200 };
+    }
+    if (!checkDeclinePass(pass, callId, call.receiverId)) return { ok: false, status: 403 };
+    if (call.status !== 'ringing') return { ok: true, status: 200 }; // already answered
+    const callSession = await CallSession.findOne({ callId });
+    if (callSession) await callSession.reject();
+    finishCall(callId);
+    if (ioRef) {
+        ioRef.to(call.callerId).emit('call_rejected', { callId });
+        ioRef.to(call.receiverId).emit('call_answered_elsewhere', { callId });
+    }
+    return { ok: true, status: 200 };
+};
 
 const incomingPayload = (call) => ({
     callId: call.callId,
@@ -69,12 +128,14 @@ const endDroppedCall = async (io, callId, droppedUserId) => {
     }
     const other = droppedUserId === call.callerId ? call.receiverId : call.callerId;
     io.to(other).emit('call_ended', { callId, endReason: 'connection_failed' });
+    if (call.status === 'ringing' && droppedUserId === call.callerId) stopRingingByPush(call.receiverId, callId);
 };
 
 /**
  * Initialize Socket.IO handlers
  */
 const initializeSocketHandlers = (io) => {
+    ioRef = io;
     // Middleware for socket authentication
     io.use(async (socket, next) => {
         try {
@@ -285,30 +346,39 @@ const initializeSocketHandlers = (io) => {
         /**
          * Typing indicator - start
          */
-        socket.on('typing_start', (data) => {
-            const { conversationId, recipientId } = data;
-
-            if (userSockets.has(recipientId)) {
-                io.to(recipientId).emit('user_typing', {
+        // Only shown to someone you're connected with and who hasn't blocked you (or been
+        // blocked by you). `data || {}`: a typing event sent without data used to throw an
+        // error that could stop the server.
+        socket.on('typing_start', async (data) => {
+            try {
+                const { conversationId, recipientId } = data || {};
+                if (!recipientId || !userSockets.has(String(recipientId))) return;
+                if (!(await canShowTyping(userId, recipientId))) return;
+                io.to(String(recipientId)).emit('user_typing', {
                     conversationId,
                     userId,
                 });
+            } catch (error) {
+                console.error('Typing start error:', error.message);
             }
         });
 
         /**
          * Typing indicator - stop
          */
-        socket.on('typing_stop', (data) => {
-            const { conversationId, recipientId } = data;
-
-            // userSockets.get() returns a Set of socket ids, not a room name.
-            // Emit to the recipient's room (like typing_start) so "stopped typing" actually fires.
-            if (userSockets.has(recipientId)) {
-                io.to(recipientId).emit('user_stopped_typing', {
+        socket.on('typing_stop', async (data) => {
+            try {
+                const { conversationId, recipientId } = data || {};
+                // userSockets.get() returns a Set of socket ids, not a room name.
+                // Emit to the recipient's room (like typing_start) so "stopped typing" actually fires.
+                if (!recipientId || !userSockets.has(String(recipientId))) return;
+                if (!(await canShowTyping(userId, recipientId))) return;
+                io.to(String(recipientId)).emit('user_stopped_typing', {
                     conversationId,
                     userId,
                 });
+            } catch (error) {
+                console.error('Typing stop error:', error.message);
             }
         });
 
@@ -362,11 +432,20 @@ const initializeSocketHandlers = (io) => {
                 } else {
                     // Phone offline / app closed: wake it with a push. When the app opens and
                     // reconnects, the ringing call is delivered again (see the connection handler).
+                    // On Android builds with the call-service module, this push opens a full-screen
+                    // ringing screen even when the app is closed; other phones show it as a notification.
                     const receiver = await User.findById(receiverId).select('pushToken');
                     sendPushToUser(receiver, {
                         title: call.caller.name || 'Lend2Talk',
                         body: call.callType === 'video' ? 'Incoming video call' : 'Incoming voice call',
-                        data: { type: 'incoming_call', callId },
+                        data: {
+                            type: 'incoming_call',
+                            callId,
+                            callType: call.callType,
+                            callerId,
+                            callerName: call.caller.name || 'Lend2Talk',
+                            declinePass: makeDeclinePass(callId, receiverId),
+                        },
                         channelId: 'calls',
                         ttl: Math.ceil(RING_TIMEOUT_MS / 1000),
                     });
@@ -457,6 +536,8 @@ const initializeSocketHandlers = (io) => {
                     callSession.endReason = endReason;
                     callSession.endedAt = new Date();
                     await callSession.save();
+                    // their phone may be ringing from a push (app closed): stop it
+                    if (userId === callerId) stopRingingByPush(receiverId, callId);
                 } else {
                     await callSession.end(endReason);
                 }
@@ -557,6 +638,7 @@ const isUserOnline = (userId) => {
 
 module.exports = {
     initializeSocketHandlers,
+    declineCallFromNotification,
     getUserSocketId,
     isUserOnline,
 };

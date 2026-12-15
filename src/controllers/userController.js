@@ -1,5 +1,6 @@
 const User = require('../models/User');
 const Report = require('../models/Report');
+const { forgetPair } = require('../utils/blocks');
 
 /**
  * Block a user
@@ -18,6 +19,7 @@ exports.blockUser = async (req, res) => {
             user.blockedUsers.push(targetUserId);
             await user.save();
         }
+        forgetPair(userId, targetUserId); // "typing…" stops at once
 
         res.json({ success: true, message: "User blocked successfully" });
     } catch (error) {
@@ -39,6 +41,7 @@ exports.unblockUser = async (req, res) => {
             (id) => id.toString() !== targetUserId
         );
         await user.save();
+        forgetPair(userId, targetUserId);
 
         res.json({ success: true, message: "User unblocked successfully" });
     } catch (error) {

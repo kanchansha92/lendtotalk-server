@@ -6,6 +6,15 @@ class ErrorResponse extends Error {
 }
 
 const errorHandler = (err, req, res, next) => {
+  // Problems with the request itself (too big, or not valid JSON): short clear answer,
+  // and no full error dump in the log every time
+  if (err && err.type === 'entity.too.large') {
+    return res.status(413).json({ success: false, message: 'This request is too large.' });
+  }
+  if (err && err.type === 'entity.parse.failed') {
+    return res.status(400).json({ success: false, message: 'The request data is not valid.' });
+  }
+
   let error = { ...err };
   error.message = err.message;
 

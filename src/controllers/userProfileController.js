@@ -69,12 +69,48 @@ exports.updateProfile = async (req, res) => {
       user,
     });
   } catch (error) {
-    res.status(500).json({
-      success: false,
-      message: "Profile update failed",
-      error: error.message,
-    });
+    // The person sees a clear message they can act on; the technical details stay in the
+    // server log only (they used to be sent back in the reply as `error`).
+    const { status, message } = friendlyProfileError(error);
+    if (status === 500) console.error("Update profile error:", error);
+    res.status(status).json({ success: false, message });
   }
 };
+
+/* Turn a save error into a plain message for the app */
+const FIELD_MESSAGES = {
+  bio: "Your bio can be at most 500 characters.",
+  age: "Please enter an age between 18 and 100.",
+  gender: "Please choose a gender from the list.",
+  lookingFor: "Please choose what you're looking for from the list.",
+  email: "Please enter a valid email address.",
+  name: "Please enter your name.",
+  interests: "Please choose your interests from the list.",
+};
+
+function friendlyProfileError(error) {
+  // Details that break the account's rules (too long, out of range, not in the list)
+  if (error && (error.name === "ValidationError" || error.name === "CastError")) {
+    const paths = error.name === "ValidationError" ? Object.keys(error.errors || {}) : [error.path];
+    const field = paths
+      .map((p) => String(p || "").split(".")[0])
+      .find((p) => FIELD_MESSAGES[p]);
+    return {
+      status: 400,
+      message: field ? FIELD_MESSAGES[field] : "Some of your details aren't valid. Please check them and try again.",
+    };
+  }
+  // Email (or phone) already used by another account
+  if (error && error.code === 11000) {
+    const key = Object.keys(error.keyPattern || error.keyValue || {})[0];
+    return {
+      status: 409,
+      message: key === "phone"
+        ? "This phone number is already used by another account."
+        : "This email is already used by another account.",
+    };
+  }
+  return { status: 500, message: "Couldn't save your changes. Please try again." };
+}
 
 

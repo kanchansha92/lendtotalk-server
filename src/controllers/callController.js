@@ -260,14 +260,63 @@ exports.rejectCall = async (req, res) => {
 };
 
 /**
- * ICE servers for WebRTC. STUN is always included; add a TURN server in .env
- * (TURN_URL — comma separated allowed — plus TURN_USERNAME and TURN_CREDENTIAL)
- * so calls also connect between very different networks (e.g. mobile data ↔ office Wi-Fi).
+ * ICE servers for WebRTC (the app asks for these at the start of every call).
+ *
+ * STUN alone often isn't enough: calls between mobile data and Wi-Fi, or across Indian
+ * mobile carriers (which share public IP addresses), need a TURN relay or they connect with
+ * no sound / video. Two ways to add one, set in .env / Render (never in the app):
+ *
+ *  1. Cloudflare TURN (recommended; first 1,000 GB a month free):
+ *       CLOUDFLARE_TURN_KEY_ID      the TURN key's ID   (Cloudflare dashboard > Realtime > TURN Server)
+ *       CLOUDFLARE_TURN_API_TOKEN   the TURN key's API token
+ *     The server asks Cloudflare for a short-lived login for each call, so no permanent
+ *     TURN password is ever sent to phones.
+ *
+ *  2. Any other TURN server with a fixed login:
+ *       TURN_URL (comma separated allowed), TURN_USERNAME, TURN_CREDENTIAL
  */
+const axios = require('axios');
+
+const TURN_LOGIN_TTL_SECONDS = 24 * 60 * 60; // far longer than any call; Cloudflare allows up to 48 h
+const CLOUDFLARE_TIMEOUT_MS = 4000;
+let warnedNoTurn = false;
+
+const cloudflareIceServers = async () => {
+    const keyId = process.env.CLOUDFLARE_TURN_KEY_ID;
+    const token = process.env.CLOUDFLARE_TURN_API_TOKEN;
+    if (!keyId || !token) return [];
+    try {
+        const { data } = await axios.post(
+            `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(keyId)}/credentials/generate-ice-servers`,
+            { ttl: TURN_LOGIN_TTL_SECONDS },
+            {
+                headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+                timeout: CLOUDFLARE_TIMEOUT_MS,
+            }
+        );
+        const list = Array.isArray(data && data.iceServers) ? data.iceServers : (data && data.iceServers ? [data.iceServers] : []);
+        return list
+            .map((s) => ({
+                ...s,
+                // Port 53 addresses are known to time out on many networks: leave them out
+                urls: [].concat(s.urls || []).filter((u) => typeof u === 'string' && !/:53(\?|$)/.test(u)),
+            }))
+            .filter((s) => s.urls.length);
+    } catch (error) {
+        // Never log the token; the call still works on the other servers when possible
+        const status = error && error.response ? error.response.status : null;
+        console.error(`Cloudflare TURN unavailable (${status || (error && error.code) || 'error'}) - using the other servers`);
+        return [];
+    }
+};
+
 exports.getIceServers = async (req, res) => {
     const iceServers = [
         { urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] },
     ];
+
+    iceServers.push(...(await cloudflareIceServers()));
+
     if (process.env.TURN_URL) {
         iceServers.push({
             urls: process.env.TURN_URL.split(',').map(s => s.trim()).filter(Boolean),
@@ -275,5 +324,33 @@ exports.getIceServers = async (req, res) => {
             credential: process.env.TURN_CREDENTIAL || undefined,
         });
     }
+
+    const hasTurn = iceServers.some((s) => [].concat(s.urls).some((u) => /^turns?:/.test(u)));
+    if (!hasTurn && !warnedNoTurn) {
+        warnedNoTurn = true;
+        console.warn('No TURN server is set up: calls between different networks (e.g. mobile data and Wi-Fi) may connect without sound or video. See getIceServers in callController.js.');
+    }
+
     res.json({ success: true, iceServers });
+};
+
+/**
+ * Decline a ringing call from Android's full-screen call screen while the app is closed.
+ * No login token: the push for this call carried a one-time "decline pass" that only works
+ * for this call and the person being called, and expires soon after the ringing stops.
+ */
+exports.declineFromNotification = async (req, res) => {
+    try {
+        const { callId } = req.params;
+        const pass = req.body && req.body.pass;
+        if (!callId || typeof pass !== 'string') {
+            return res.status(400).json({ success: false, message: 'Missing decline pass' });
+        }
+        const { declineCallFromNotification } = require('../utils/socketHandler');
+        const result = await declineCallFromNotification(String(callId), pass);
+        return res.status(result.status).json({ success: result.ok });
+    } catch (error) {
+        console.error('Decline from notification error:', error.message);
+        return res.status(500).json({ success: false });
+    }
 };
