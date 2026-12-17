@@ -1157,6 +1157,7 @@ const { searchRegex } = require('../utils/searchText');
 const cloudinary = require('../config/cloudinary');
 const streamifier = require('streamifier');
 const { sendPushToUser } = require('../utils/push');
+const { checkReplyTo, REPLY_NOT_IN_CHAT } = require('../utils/replyTo');
 
 /**
  * 🔔 Realtime emit helper.
@@ -1187,6 +1188,35 @@ async function notifyMessagesDeleted(req, userId, messageIds) {
         }
     } catch (e) {
         console.error('notifyMessagesDeleted error:', e);
+    }
+}
+
+/** The newest message of a chat that hasn't been deleted, or null. */
+function latestVisibleMessage(conversationId) {
+    return Message.findOne({ conversationId, isDeleted: false }).sort({ createdAt: -1 });
+}
+
+/**
+ * When a chat's latest message was deleted, show the newest remaining message in the Chats list
+ * instead (or none). The chat keeps its place in the list. Only changed while the chat still points
+ * at the deleted message, so a message that arrives at the same moment is never overwritten.
+ */
+async function refreshLastMessage(conversationIds) {
+    const ids = [...new Set((conversationIds || []).map((id) => id && id.toString()).filter(Boolean))];
+    for (const cid of ids) {
+        try {
+            const conv = await Conversation.findById(cid).select('lastMessage');
+            if (!conv || !conv.lastMessage) continue;
+            const current = await Message.findById(conv.lastMessage).select('isDeleted');
+            if (current && !current.isDeleted) continue;
+            const latest = await latestVisibleMessage(cid).select('_id');
+            await Conversation.updateOne(
+                { _id: cid, lastMessage: conv.lastMessage },
+                { $set: { lastMessage: latest ? latest._id : null } }
+            );
+        } catch (e) {
+            console.error('Refresh last message error:', e);
+        }
     }
 }
 
@@ -1224,6 +1254,10 @@ exports.searchUnified = async (req, res) => {
             return res.json({ success: true, users: [], messages: [] });
         }
 
+        // ?scope=people: only people (newer apps search message text on the phone, see
+        // getSearchableMessages, because text messages are stored scrambled)
+        const peopleOnly = req.query.scope === 'people';
+
         // 1. Search Connections (Users)
         const connections = await ConnectionRequest.find({
             $or: [
@@ -1241,7 +1275,12 @@ exports.searchUnified = async (req, res) => {
             name: { $regex: regex }
         }).select('name profilePicture city state bio isCurrentlyOnline');
 
-        // 2. Search Messages
+        if (peopleOnly) {
+            return res.json({ success: true, users: matchedUsers, messages: [] });
+        }
+
+        // 2. Search Messages (older apps). Scrambled (encrypted) text can't be searched here:
+        // matching it only returned random messages, so only plain-text messages are searched.
         const conversations = await Conversation.find({
             participants: userId,
             isDeleted: false
@@ -1252,6 +1291,7 @@ exports.searchUnified = async (req, res) => {
         const matchedMessages = await Message.find({
             conversationId: { $in: conversationIds },
             messageType: 'text',
+            isEncrypted: { $ne: true },
             content: { $regex: regex },
             isDeleted: false
         })
@@ -1299,6 +1339,64 @@ exports.searchUnified = async (req, res) => {
             success: false,
             message: 'Failed to search'
         });
+    }
+};
+
+/**
+ * Recent text messages from all my chats, for searching on the phone (GET /api/chat/search-index).
+ * Text messages are stored scrambled, so the server can't search them; the app unscrambles these
+ * with its chat keys and searches them itself. Deleted messages and messages from before I
+ * cleared a chat are left out. ?limit= (default 1000, at most 2000), newest first.
+ */
+exports.getSearchableMessages = async (req, res) => {
+    try {
+        const userId = req.user._id;
+        const me = userId.toString();
+        const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 1000, 1), 2000);
+
+        const conversations = await Conversation.find({ participants: userId, isDeleted: false })
+            .select('participants clearedAt')
+            .populate('participants', 'name profilePicture');
+        if (!conversations.length) return res.json({ success: true, messages: [] });
+
+        const byId = new Map(conversations.map((c) => [c._id.toString(), c]));
+        const inMyChats = conversations.map((c) => {
+            const cleared = c.clearedAt && typeof c.clearedAt.get === 'function' ? c.clearedAt.get(me) : null;
+            return cleared ? { conversationId: c._id, createdAt: { $gt: cleared } } : { conversationId: c._id };
+        });
+
+        const found = await Message.find({
+            $or: inMyChats,
+            messageType: 'text',
+            isDeleted: false,
+            content: { $nin: [null, ''] },
+        })
+            .select('conversationId sender content iv isEncrypted createdAt')
+            .populate('sender', 'name profilePicture')
+            .sort({ createdAt: -1 })
+            .limit(limit)
+            .lean();
+
+        const messages = found.map((m) => {
+            const conv = byId.get(String(m.conversationId));
+            const other = conv && conv.participants.find((p) => p && String(p._id) !== me);
+            return {
+                _id: m._id,
+                messageType: 'text',
+                content: m.content,
+                iv: m.iv || null,
+                isEncrypted: !!m.isEncrypted,
+                createdAt: m.createdAt,
+                sender: m.sender,
+                conversationId: String(m.conversationId),
+                otherParticipant: other ? { _id: other._id, name: other.name, profilePicture: other.profilePicture } : null,
+            };
+        });
+
+        res.json({ success: true, messages });
+    } catch (error) {
+        console.error('Searchable messages error:', error);
+        res.status(500).json({ success: false, message: 'Failed to load messages for search' });
     }
 };
 
@@ -1369,6 +1467,19 @@ exports.getConversations = async (req, res) => {
             .populate('lastMessage')
             .sort({ lastMessageAt: -1 });
 
+        // Never show a deleted message as the preview (covers chats deleted before this fix too)
+        const previewFix = new Map();
+        await Promise.all(conversations.map(async (conv) => {
+            if (conv.lastMessage && conv.lastMessage.isDeleted) {
+                const latest = await latestVisibleMessage(conv._id);
+                previewFix.set(conv._id.toString(), latest || null);
+                await Conversation.updateOne(
+                    { _id: conv._id, lastMessage: conv.lastMessage._id },
+                    { $set: { lastMessage: latest ? latest._id : null } }
+                );
+            }
+        }));
+
         let totalUnreadCount = 0;
         const formattedConversations = conversations.map((conv) => {
             const otherParticipant = conv.participants.find(
@@ -1381,7 +1492,7 @@ exports.getConversations = async (req, res) => {
             return {
                 _id: conv._id,
                 participant: otherParticipant,
-                lastMessage: conv.lastMessage,
+                lastMessage: previewFix.has(conv._id.toString()) ? previewFix.get(conv._id.toString()) : conv.lastMessage,
                 lastMessageAt: conv.lastMessageAt,
                 unreadCount: unread,
                 isMuted: conv.mutedBy.some(id => id.toString() === userId.toString()),
@@ -1478,7 +1589,8 @@ exports.getMessages = async (req, res) => {
 
         const messages = await Message.find(query)
             .populate('sender', 'name profilePicture')
-            .populate('replyTo')
+            // Only show a replied-to message from this same chat (older bad links show nothing)
+            .populate({ path: 'replyTo', match: { conversationId } })
             .sort({ createdAt: -1 })
             .limit(limit * 1)
             .skip((page - 1) * limit);
@@ -1520,6 +1632,12 @@ exports.sendTextMessage = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Conversation not found' });
         }
 
+        // A reply must point at a message in this chat (never someone else's chat)
+        const reply = await checkReplyTo(replyTo, conversation._id);
+        if (!reply.ok) {
+            return res.status(400).json({ success: false, message: REPLY_NOT_IN_CHAT });
+        }
+
         const otherParticipant = conversation.participants.find(
             (p) => p.toString() !== userId.toString()
         );
@@ -1546,7 +1664,7 @@ exports.sendTextMessage = async (req, res) => {
             sender: userId,
             messageType: 'text',
             content,
-            replyTo: replyTo || null,
+            replyTo: reply.value,
             iv: iv || null,
             isEncrypted: isEncrypted || false,
         });
@@ -1555,7 +1673,7 @@ exports.sendTextMessage = async (req, res) => {
         await conversation.incrementUnread(otherParticipant);
 
         await message.populate('sender', 'name profilePicture');
-        if (replyTo) await message.populate('replyTo');
+        if (reply.value) await message.populate('replyTo');
 
         // 🔔 Realtime delivery to the recipient (instant update + foreground notif)
         emitToUser(req, otherParticipant, 'new_message', message);
@@ -1601,6 +1719,12 @@ exports.sendImageMessage = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Conversation not found' });
         }
 
+        // A reply must point at a message in this chat (never someone else's chat)
+        const reply = await checkReplyTo(replyTo, conversation._id);
+        if (!reply.ok) {
+            return res.status(400).json({ success: false, message: REPLY_NOT_IN_CHAT });
+        }
+
         const otherParticipant = conversation.participants.find(
             (p) => p.toString() !== userId.toString()
         );
@@ -1644,7 +1768,7 @@ exports.sendImageMessage = async (req, res) => {
             fileSize: uploadResult.bytes, // 🔥 BEST SOURCE
             mimeType: req.file.mimetype,
             cloudinaryPublicId: uploadResult.public_id,
-            replyTo: replyTo || null,
+            replyTo: reply.value,
             content: content || null,
         });
 
@@ -1694,6 +1818,12 @@ exports.sendFileMessage = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Conversation not found' });
         }
 
+        // A reply must point at a message in this chat (never someone else's chat)
+        const reply = await checkReplyTo(replyTo, conversation._id);
+        if (!reply.ok) {
+            return res.status(400).json({ success: false, message: REPLY_NOT_IN_CHAT });
+        }
+
         const otherParticipant = conversation.participants.find(
             (p) => p.toString() !== userId.toString()
         );
@@ -1737,7 +1867,7 @@ exports.sendFileMessage = async (req, res) => {
             fileSize: req.file.size,
             mimeType: req.file.mimetype,
             cloudinaryPublicId: uploadResult.public_id,
-            replyTo: replyTo || null,
+            replyTo: reply.value,
         });
 
         await conversation.updateLastMessage(message._id);
@@ -1784,6 +1914,12 @@ exports.sendAudioMessage = async (req, res) => {
 
         if (!conversation) {
             return res.status(404).json({ success: false, message: 'Conversation not found' });
+        }
+
+        // A reply must point at a message in this chat (never someone else's chat)
+        const reply = await checkReplyTo(replyTo, conversation._id);
+        if (!reply.ok) {
+            return res.status(400).json({ success: false, message: REPLY_NOT_IN_CHAT });
         }
 
         const sender = await User.findById(userId);
@@ -1853,7 +1989,7 @@ exports.sendAudioMessage = async (req, res) => {
             fileSize: req.file.size,
             mimeType: req.file.mimetype,
             cloudinaryPublicId: uploadResult.public_id,
-            replyTo: replyTo || null,
+            replyTo: reply.value,
         });
 
         await conversation.updateLastMessage(message._id);
@@ -1968,6 +2104,7 @@ exports.deleteMessage = async (req, res) => {
         }
 
         await message.softDelete(userId);
+        await refreshLastMessage([message.conversationId]);
         await notifyMessagesDeleted(req, userId, [message._id]);
 
         res.json({ success: true, message: 'Message deleted' });
@@ -2044,6 +2181,8 @@ exports.deleteMessagesBulk = async (req, res) => {
         );
 
         if (result.modifiedCount > 0) {
+            const chats = await Message.distinct('conversationId', { _id: { $in: messageIds }, sender: userId, isDeleted: true });
+            await refreshLastMessage(chats);
             await notifyMessagesDeleted(req, userId, messageIds);
         }
 

@@ -255,6 +255,13 @@ router.post('/messages/bulk-delete', chatController.deleteMessagesBulk);
 router.get('/search/unified', chatController.searchUnified);
 
 /**
+ * @route   GET /api/chat/search-index
+ * @desc    Recent text messages (still scrambled) for searching on the phone
+ * @access  Private
+ */
+router.get('/search-index', chatController.getSearchableMessages);
+
+/**
  * @route   GET /api/chat/search/:conversationId
  * @desc    Search messages in a conversation
  * @access  Private

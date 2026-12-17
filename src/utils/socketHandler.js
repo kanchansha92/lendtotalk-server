@@ -6,6 +6,7 @@ const Conversation = require('../models/Conversation');
 const CallSession = require('../models/CallSession');
 const ConnectionRequest = require('../models/ConnectionRequest');
 const { isBlockedBetween, canShowTyping } = require('./blocks');
+const { checkReplyTo, REPLY_NOT_IN_CHAT } = require('./replyTo');
 
 // Store active socket connections
 const userSockets = new Map(); // userId -> Set(socketId)
@@ -238,6 +239,12 @@ const initializeSocketHandlers = (io) => {
                     }
                 }
 
+                // A reply must point at a message in this chat (never someone else's chat)
+                const reply = await checkReplyTo(replyTo, conversation._id);
+                if (!reply.ok) {
+                    return socket.emit('message_error', { error: REPLY_NOT_IN_CHAT });
+                }
+
                 // Create message
                 const message = await Message.create({
                     conversationId,
@@ -248,7 +255,7 @@ const initializeSocketHandlers = (io) => {
                     fileName,
                     fileSize,
                     mimeType,
-                    replyTo,
+                    replyTo: reply.value,
                     iv,
                     isEncrypted: isEncrypted || false,
                 });
